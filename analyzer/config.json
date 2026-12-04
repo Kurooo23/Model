@@ -1,0 +1,15 @@
+{
+  "modelPath": "models/rtdetr_chili.onnx",
+  "inputWidth": 640,
+  "inputHeight": 640,
+  "confidenceThreshold": 0.45,
+  "iouMatchThreshold": 0.25,
+  "maxCentroidDistance": 0.15,
+  "threads": 0,
+  "classes": [
+    { "id": 0, "name": "Mentah", "maturityIndex": 0.0 },
+    { "id": 1, "name": "Setengah Matang", "maturityIndex": 0.5 },
+    { "id": 2, "name": "Matang", "maturityIndex": 1.0 }
+  ]
+}
+

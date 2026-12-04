@@ -1,0 +1,297 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from chili_analyzer.config import AnalyzerConfig
+from chili_analyzer.inference import RtDetrEngine, onnxruntime_available
+from chili_analyzer.spatiotemporal import SessionDetections, build_spatiotemporal_report
+
+WITA_TZ = timezone(timedelta(hours=8))
+
+
+@dataclass
+class CapturedFrame:
+    date: str
+    session_time: str
+    timestamp_epoch_sec: int
+    path: Path
+    relative_path: str
+
+
+def resolve_model_path(config_path: Path | None, raw_model_path: str) -> Path:
+    candidate = Path(raw_model_path)
+    if candidate.is_absolute():
+        return candidate
+    if config_path is not None:
+        return config_path.parent / candidate
+    return candidate
+
+
+def is_valid_date(date_str: str) -> bool:
+    if len(date_str) != 10 or date_str[4] != "-" or date_str[7] != "-":
+        return False
+    return (
+        date_str[:4].isdigit()
+        and date_str[5:7].isdigit()
+        and date_str[8:10].isdigit()
+    )
+
+
+def parse_wita_epoch(date_str: str, hhmmss: str) -> int | None:
+    if not is_valid_date(date_str) or len(hhmmss) != 6 or not hhmmss.isdigit():
+        return None
+    try:
+        dt = datetime(
+            int(date_str[0:4]),
+            int(date_str[5:7]),
+            int(date_str[8:10]),
+            int(hhmmss[0:2]),
+            int(hhmmss[2:4]),
+            int(hhmmss[4:6]),
+            tzinfo=WITA_TZ,
+        )
+    except ValueError:
+        return None
+    return int(dt.timestamp())
+
+
+def scan_captured_frames(captures_dir: Path, target_date: str) -> list[CapturedFrame]:
+    if not captures_dir.exists():
+        return []
+
+    frames: list[CapturedFrame] = []
+    for day_entry in captures_dir.iterdir():
+        if not day_entry.is_dir():
+            continue
+        date_str = day_entry.name
+        if not is_valid_date(date_str) or date_str > target_date:
+            continue
+
+        for file_entry in day_entry.iterdir():
+            if not file_entry.is_file():
+                continue
+            file_name = file_entry.name
+            if not file_name.endswith("_foto.jpg") or len(file_name) < 15:
+                continue
+            hhmmss = file_name[:6]
+            epoch_sec = parse_wita_epoch(date_str, hhmmss)
+            if epoch_sec is None:
+                continue
+            session_time = f"{hhmmss[0:2]}:{hhmmss[2:4]}"
+            frames.append(
+                CapturedFrame(
+                    date=date_str,
+                    session_time=session_time,
+                    timestamp_epoch_sec=epoch_sec,
+                    path=file_entry,
+                    relative_path=f"{date_str}/{file_name}",
+                )
+            )
+
+    frames.sort(key=lambda f: (f.timestamp_epoch_sec, f.relative_path))
+    return frames
+
+
+def _cmd_status(config_path: Path | None, config: AnalyzerConfig) -> int:
+    model_path = resolve_model_path(config_path, config.model_path)
+    out = {
+        "ok": True,
+        "runtime": "python",
+        "pythonVersion": sys.version.split()[0],
+        "onnxRuntimeAvailable": onnxruntime_available(),
+        "modelPath": str(model_path),
+        "modelExists": model_path.exists(),
+        "threads": config.effective_threads(),
+        "classes": len(config.classes),
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def _cmd_analyze(
+    config_path: Path | None,
+    config: AnalyzerConfig,
+    captures_dir: Path,
+    output_dir: Path,
+    target_date: str,
+) -> int:
+    threads = config.effective_threads()
+    model_path = resolve_model_path(config_path, config.model_path)
+
+    if not model_path.exists():
+        out = {
+            "status": "model_missing",
+            "message": (
+                f"File model RT-DETR ONNX belum ditemukan di {model_path}. "
+                "Ekspor model RT-DETR ke .onnx terlebih dahulu."
+            ),
+            "outputFile": None,
+            "threadsUsed": threads,
+            "sessionsProcessed": 0,
+            "totalTracks": 0,
+        }
+        print(json.dumps(out))
+        return 2
+
+    try:
+        frames = scan_captured_frames(captures_dir, target_date)
+    except OSError as exc:
+        print(f"Gagal membaca direktori {captures_dir}: {exc}", file=sys.stderr)
+        return 1
+
+    if not frames:
+        out = {
+            "status": "no_captures",
+            "message": f"Belum ada file *_foto.jpg di {captures_dir} sampai tanggal {target_date}.",
+            "outputFile": None,
+            "threadsUsed": threads,
+            "sessionsProcessed": 0,
+            "totalTracks": 0,
+        }
+        print(json.dumps(out))
+        return 0
+
+    try:
+        engine = RtDetrEngine(model_path, config)
+        predictions = engine.predict_batch([f.path for f in frames])
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    sessions = [
+        SessionDetections(
+            date=frame.date,
+            session_time=frame.session_time,
+            timestamp_epoch_sec=frame.timestamp_epoch_sec,
+            image_path=frame.relative_path,
+            detections=detections,
+        )
+        for frame, detections in zip(frames, predictions, strict=True)
+    ]
+
+    report = build_spatiotemporal_report(
+        sessions=sessions,
+        target_date=target_date,
+        config=config,
+        generated_at_epoch_sec=int(time.time()),
+    )
+
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        out_file = output_dir / f"{target_date}.json"
+        out_file.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+    except OSError as exc:
+        print(f"Gagal menulis file hasil ke {output_dir}: {exc}", file=sys.stderr)
+        return 1
+
+    summary = {
+        "status": "ok",
+        "message": f"Analisis selesai untuk tanggal {target_date}.",
+        "outputFile": str(out_file),
+        "threadsUsed": threads,
+        "sessionsProcessed": report.total_sessions_processed,
+        "totalTracks": report.total_tracks,
+    }
+    print(json.dumps(summary))
+    return 0
+
+
+def _cmd_track_json(
+    config: AnalyzerConfig,
+    input_path: Path,
+    output_path: Path,
+    target_date: str,
+) -> int:
+    try:
+        raw = input_path.read_text(encoding="utf-8")
+        raw_sessions = json.loads(raw)
+        sessions = [SessionDetections.from_dict(item) for item in raw_sessions]
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        print(f"Gagal memproses input JSON {input_path}: {exc}", file=sys.stderr)
+        return 1
+
+    report = build_spatiotemporal_report(
+        sessions=sessions,
+        target_date=target_date,
+        config=config,
+        generated_at_epoch_sec=int(time.time()),
+    )
+
+    try:
+        if output_path.parent:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+    except OSError as exc:
+        print(f"Gagal menulis {output_path}: {exc}", file=sys.stderr)
+        return 1
+
+    print(str(output_path))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    config_parent = argparse.ArgumentParser(add_help=False)
+    config_parent.add_argument(
+        "--config",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Path file konfigurasi JSON",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="chili-analyzer",
+        description="Worker Python (RT-DETR ONNX + Spatio-Temporal) untuk analisis dan estimasi laju kematangan cabai",
+    )
+    parser.add_argument("--config", type=Path, default=None, help="Path file konfigurasi JSON")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser(
+        "status",
+        parents=[config_parent],
+        help="Periksa status konfigurasi, onnxruntime, model .onnx, dan CPU",
+    )
+
+    analyze_p = sub.add_parser(
+        "analyze",
+        parents=[config_parent],
+        help="Jalankan inferensi RT-DETR + analisis spasio-temporal",
+    )
+    analyze_p.add_argument("--captures-dir", type=Path, required=True)
+    analyze_p.add_argument("--output-dir", type=Path, required=True)
+    analyze_p.add_argument("--date", type=str, required=True)
+
+    track_p = sub.add_parser(
+        "track-json",
+        parents=[config_parent],
+        help="Uji perhitungan spasio-temporal dari file JSON deteksi",
+    )
+    track_p.add_argument("--input", type=Path, required=True)
+    track_p.add_argument("--output", type=Path, required=True)
+    track_p.add_argument("--date", type=str, required=True)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        config = AnalyzerConfig.load_or_default(args.config)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if args.command == "status":
+        return _cmd_status(args.config, config)
+    if args.command == "analyze":
+        return _cmd_analyze(args.config, config, args.captures_dir, args.output_dir, args.date)
+    if args.command == "track-json":
+        return _cmd_track_json(config, args.input, args.output, args.date)
+    return 1
