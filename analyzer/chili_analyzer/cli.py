@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from chili_analyzer.cloud_worker import check_supabase_connection, run_cloud_pipeline
 from chili_analyzer.config import AnalyzerConfig
 from chili_analyzer.inference import RtDetrEngine, onnxruntime_available
 from chili_analyzer.spatiotemporal import SessionDetections, build_spatiotemporal_report
@@ -275,7 +276,55 @@ def build_parser() -> argparse.ArgumentParser:
     track_p.add_argument("--output", type=Path, required=True)
     track_p.add_argument("--date", type=str, required=True)
 
+    sub.add_parser(
+        "check-supabase",
+        parents=[config_parent],
+        help="Verifikasi koneksi GitHub Actions / lokal ke tabel & Storage Supabase",
+    )
+
+    cloud_p = sub.add_parser(
+        "cloud-run",
+        parents=[config_parent],
+        help="Capture RTSP (atau gambar lokal), inferensi RT-DETR ONNX, dan simpan ke Supabase",
+    )
+    cloud_p.add_argument("--rtsp-url", type=str, default=None, help="Override RTSP_URL dari env")
+    cloud_p.add_argument("--image", type=Path, default=None, help="Pakai file foto lokal untuk uji coba tanpa RTSP")
+    cloud_p.add_argument("--duration", type=int, default=30, help="Durasi cuplikan RTSP dalam detik (default: 30)")
+    cloud_p.add_argument("--source", type=str, default="scheduled", help="Sumber eksekusi: scheduled atau manual")
+    cloud_p.add_argument("--date", type=str, default=None, help="Override tanggal WITA YYYY-MM-DD")
+    cloud_p.add_argument("--session-time", type=str, default=None, help="Override jam sesi HH:MM WITA")
+
     return parser
+
+
+def _cmd_check_supabase() -> int:
+    try:
+        result = check_supabase_connection()
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _cmd_cloud_run(config_path: Path | None, config: AnalyzerConfig, args: argparse.Namespace) -> int:
+    model_path = resolve_model_path(config_path, config.model_path)
+    try:
+        result = run_cloud_pipeline(
+            config=config,
+            model_path=model_path,
+            rtsp_url=args.rtsp_url,
+            image_path=args.image,
+            duration_sec=args.duration,
+            source=args.source,
+            target_date=args.date,
+            session_time=args.session_time,
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -294,4 +343,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_analyze(args.config, config, args.captures_dir, args.output_dir, args.date)
     if args.command == "track-json":
         return _cmd_track_json(config, args.input, args.output, args.date)
+    if args.command == "check-supabase":
+        return _cmd_check_supabase()
+    if args.command == "cloud-run":
+        return _cmd_cloud_run(args.config, config, args)
     return 1

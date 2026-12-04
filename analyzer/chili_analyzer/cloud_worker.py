@@ -1,0 +1,390 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from chili_analyzer.config import AnalyzerConfig
+from chili_analyzer.inference import RtDetrEngine
+from chili_analyzer.spatiotemporal import (
+    BoundingBox,
+    RawDetection,
+    SessionDetections,
+    build_spatiotemporal_report,
+)
+
+WITA_TZ = timezone(timedelta(hours=8))
+STORAGE_BUCKET = "captures"
+
+
+def _import_cv2():
+    try:
+        import cv2
+    except ImportError as exc:
+        raise RuntimeError(
+            "Paket 'opencv-python-headless' belum terpasang. Jalankan `pip install -r requirements.txt` di folder analyzer."
+        ) from exc
+    return cv2
+
+
+def _import_supabase():
+    try:
+        from supabase import create_client
+    except ImportError as exc:
+        raise RuntimeError(
+            "Paket 'supabase' belum terpasang. Jalankan `pip install -r requirements.txt` di folder analyzer."
+        ) from exc
+    return create_client
+
+
+def get_supabase_credentials(
+    url: str | None = None,
+    key: str | None = None,
+) -> tuple[str, str]:
+    resolved_url = (url or os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+    resolved_key = (
+        key
+        or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        or os.getenv("SUPABASE_KEY")
+        or ""
+    ).strip()
+
+    if not resolved_url or not resolved_key:
+        raise RuntimeError(
+            "SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY wajib diisi di environment / GitHub Actions Secrets."
+        )
+    return resolved_url, resolved_key
+
+
+def create_supabase_client(url: str | None = None, key: str | None = None):
+    create_client = _import_supabase()
+    resolved_url, resolved_key = get_supabase_credentials(url, key)
+    return create_client(resolved_url, resolved_key)
+
+
+def now_wita() -> datetime:
+    return datetime.now(WITA_TZ)
+
+
+def capture_best_frame_rtsp(
+    rtsp_url: str,
+    output_path: Path,
+    duration_sec: int = 30,
+    sample_interval_sec: float = 0.5,
+) -> Path:
+    """Mencuplik aliran RTSP selama duration_sec dan memilih 1 frame paling tajam (Laplacian variance)."""
+    cv2 = _import_cv2()
+    os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+
+    cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
+    if not cap.isOpened():
+        raise RuntimeError(
+            "Gagal membuka stream RTSP. Pastikan kamera aktif dan RTSP_URL/tunnel dapat diakses dari internet."
+        )
+
+    best_frame = None
+    best_score = -1.0
+    frames_evaluated = 0
+    started = time.monotonic()
+    deadline = started + max(1, duration_sec)
+    next_sample = started
+
+    try:
+        while time.monotonic() < deadline:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                if frames_evaluated > 0:
+                    break
+                time.sleep(0.2)
+                continue
+
+            now = time.monotonic()
+            if now < next_sample and frames_evaluated > 0:
+                continue
+            next_sample = now + sample_interval_sec
+
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            frames_evaluated += 1
+
+            if sharpness > best_score:
+                best_score = sharpness
+                best_frame = frame.copy()
+    finally:
+        cap.release()
+
+    if best_frame is None:
+        raise RuntimeError("Tidak ada frame valid yang berhasil dibaca dari stream RTSP.")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ok_write = cv2.imwrite(
+        str(output_path),
+        best_frame,
+        [int(cv2.IMWRITE_JPEG_QUALITY), 92],
+    )
+    if not ok_write:
+        raise RuntimeError(f"Gagal menyimpan frame terbaik ke {output_path}.")
+
+    return output_path
+
+
+def check_supabase_connection(url: str | None = None, key: str | None = None) -> dict:
+    """Memverifikasi koneksi ke tabel PostgreSQL dan Storage bucket 'captures' di Supabase."""
+    client = create_supabase_client(url, key)
+
+    tables_status: dict[str, int] = {}
+    for table_name in ("capture_sessions", "chili_observations", "daily_reports"):
+        resp = client.table(table_name).select("*", count="exact").limit(1).execute()
+        tables_status[table_name] = int(resp.count or 0)
+
+    buckets = client.storage.list_buckets()
+    bucket_names = [
+        b.name if hasattr(b, "name") else b.get("name", "")
+        for b in (buckets or [])
+    ]
+
+    return {
+        "ok": True,
+        "supabaseConnected": True,
+        "tables": tables_status,
+        "capturesBucketReady": STORAGE_BUCKET in bucket_names,
+        "bucketsFound": bucket_names,
+    }
+
+
+def _load_historical_sessions(
+    client,
+    target_date: str,
+) -> list[SessionDetections]:
+    sessions_resp = (
+        client.table("capture_sessions")
+        .select("id, capture_date, session_time, captured_at, image_url")
+        .lte("capture_date", target_date)
+        .order("captured_at")
+        .execute()
+    )
+    session_rows = sessions_resp.data or []
+    if not session_rows:
+        return []
+
+    obs_resp = (
+        client.table("chili_observations")
+        .select(
+            "session_id, class_id, stage, maturity_index, confidence, bbox_x1, bbox_y1, bbox_x2, bbox_y2"
+        )
+        .lte("capture_date", target_date)
+        .execute()
+    )
+    obs_by_session: dict[str, list[RawDetection]] = {}
+    for row in obs_resp.data or []:
+        sid = str(row["session_id"])
+        obs_by_session.setdefault(sid, []).append(
+            RawDetection(
+                class_id=int(row["class_id"]),
+                class_name=str(row["stage"]),
+                maturity_index=float(row["maturity_index"]),
+                confidence=float(row["confidence"]),
+                bbox=BoundingBox(
+                    x1=float(row["bbox_x1"]),
+                    y1=float(row["bbox_y1"]),
+                    x2=float(row["bbox_x2"]),
+                    y2=float(row["bbox_y2"]),
+                ),
+            )
+        )
+
+    historical: list[SessionDetections] = []
+    for row in session_rows:
+        sid = str(row["id"])
+        captured_at_raw = str(row["captured_at"]).replace("Z", "+00:00")
+        try:
+            epoch_sec = int(datetime.fromisoformat(captured_at_raw).timestamp())
+        except ValueError:
+            epoch_sec = int(time.time())
+
+        historical.append(
+            SessionDetections(
+                date=str(row["capture_date"]),
+                session_time=str(row["session_time"]),
+                timestamp_epoch_sec=epoch_sec,
+                image_path=str(row["image_url"]),
+                detections=obs_by_session.get(sid, []),
+            )
+        )
+    return historical
+
+
+def _upload_capture_image(client, local_image: Path, storage_path: str) -> str:
+    payload = local_image.read_bytes()
+    client.storage.from_(STORAGE_BUCKET).upload(
+        path=storage_path,
+        file=payload,
+        file_options={"content-type": "image/jpeg", "upsert": "true"},
+    )
+    public_url = client.storage.from_(STORAGE_BUCKET).get_public_url(storage_path)
+    return str(public_url)
+
+
+def run_cloud_pipeline(
+    config: AnalyzerConfig,
+    model_path: Path,
+    rtsp_url: str | None = None,
+    image_path: Path | None = None,
+    duration_sec: int = 30,
+    source: str = "scheduled",
+    target_date: str | None = None,
+    session_time: str | None = None,
+) -> dict:
+    """Alur lengkap GitHub Actions Runner: Capture RTSP -> Inferensi RT-DETR ONNX -> Simpan ke Supabase."""
+    if not model_path.exists():
+        raise RuntimeError(
+            f"Model RT-DETR ONNX belum ditemukan di {model_path}. "
+            "Upload model ke GitHub Releases (tag v1.0, file rtdetr_chili.onnx) atau letakkan di analyzer/models/."
+        )
+
+    client = create_supabase_client()
+    now = now_wita()
+    resolved_date = target_date or now.strftime("%Y-%m-%d")
+    resolved_session_time = session_time or now.strftime("%H:%M")
+    stamp_hhmmss = now.strftime("%H%M%S")
+    epoch_sec = int(now.timestamp())
+
+    with tempfile.TemporaryDirectory(prefix="chili_runner_") as tmp_dir:
+        if image_path is not None:
+            if not image_path.exists():
+                raise RuntimeError(f"File gambar uji tidak ditemukan: {image_path}")
+            frame_path = image_path
+        else:
+            resolved_rtsp = (rtsp_url or os.getenv("RTSP_URL") or "").strip()
+            if not resolved_rtsp:
+                raise RuntimeError(
+                    "RTSP_URL belum diatur di GitHub Actions Secrets (atau gunakan --image untuk pengujian lokal)."
+                )
+            frame_path = Path(tmp_dir) / f"{stamp_hhmmss}_foto.jpg"
+            capture_best_frame_rtsp(
+                rtsp_url=resolved_rtsp,
+                output_path=frame_path,
+                duration_sec=duration_sec,
+            )
+
+        engine = RtDetrEngine(model_path, config)
+        t0 = time.perf_counter()
+        detections = engine.predict(frame_path)
+        elapsed_sec = max(time.perf_counter() - t0, 1e-6)
+        inference_ms = round(elapsed_sec * 1000.0, 2)
+        fps = round(1.0 / elapsed_sec, 2)
+
+        storage_path = f"{resolved_date}/{stamp_hhmmss}_foto.jpg"
+        image_url = _upload_capture_image(client, frame_path, storage_path)
+
+    session_upsert = (
+        client.table("capture_sessions")
+        .upsert(
+            {
+                "capture_date": resolved_date,
+                "session_time": resolved_session_time,
+                "captured_at": now.isoformat(),
+                "image_path": storage_path,
+                "image_url": image_url,
+                "total_detections": len(detections),
+                "inference_ms": inference_ms,
+                "fps": fps,
+                "source": source,
+            },
+            on_conflict="capture_date,session_time",
+        )
+        .execute()
+    )
+    session_row = (session_upsert.data or [{}])[0]
+    session_id = session_row.get("id")
+    if not session_id:
+        lookup = (
+            client.table("capture_sessions")
+            .select("id")
+            .eq("capture_date", resolved_date)
+            .eq("session_time", resolved_session_time)
+            .limit(1)
+            .execute()
+        )
+        session_id = lookup.data[0]["id"]
+
+    historical = _load_historical_sessions(client, resolved_date)
+    filtered_history = [
+        s
+        for s in historical
+        if not (s.date == resolved_date and s.session_time == resolved_session_time)
+    ]
+    current_session = SessionDetections(
+        date=resolved_date,
+        session_time=resolved_session_time,
+        timestamp_epoch_sec=epoch_sec,
+        image_path=image_url,
+        detections=detections,
+    )
+    all_sessions = [*filtered_history, current_session]
+
+    report = build_spatiotemporal_report(
+        sessions=all_sessions,
+        target_date=resolved_date,
+        config=config,
+        generated_at_epoch_sec=epoch_sec,
+    )
+
+    # Simpan observasi buah cabai pada sesi saat ini (ganti jika sesi yang sama dijalankan ulang)
+    client.table("chili_observations").delete().eq("session_id", session_id).execute()
+
+    obs_rows = []
+    for track in report.tracks:
+        for obs in track.observations:
+            if obs.date == resolved_date and obs.session_time == resolved_session_time:
+                obs_rows.append(
+                    {
+                        "session_id": session_id,
+                        "capture_date": resolved_date,
+                        "session_time": resolved_session_time,
+                        "track_id": track.track_id,
+                        "class_id": obs.class_id,
+                        "stage": obs.stage,
+                        "maturity_index": obs.maturity_index,
+                        "confidence": obs.confidence,
+                        "bbox_x1": obs.bbox.x1,
+                        "bbox_y1": obs.bbox.y1,
+                        "bbox_x2": obs.bbox.x2,
+                        "bbox_y2": obs.bbox.y2,
+                        "grid_zone": obs.grid_zone,
+                        "rate_per_day": track.rate_per_day,
+                        "estimated_days_to_ripe": track.estimated_days_to_ripe,
+                        "is_anomaly": False,
+                    }
+                )
+
+    if obs_rows:
+        client.table("chili_observations").insert(obs_rows).execute()
+
+    client.table("daily_reports").upsert(
+        {
+            "target_date": resolved_date,
+            "total_sessions": report.total_sessions_processed,
+            "total_tracks": report.total_tracks,
+            "average_rate_per_day": report.average_rate_per_day,
+            "report_json": report.to_dict(),
+            "updated_at": now.isoformat(),
+        },
+        on_conflict="target_date",
+    ).execute()
+
+    return {
+        "ok": True,
+        "status": "ok",
+        "date": resolved_date,
+        "sessionTime": resolved_session_time,
+        "sessionId": session_id,
+        "imageUrl": image_url,
+        "detections": len(detections),
+        "inferenceMs": inference_ms,
+        "fps": fps,
+        "totalTracks": report.total_tracks,
+        "totalSessionsProcessed": report.total_sessions_processed,
+    }

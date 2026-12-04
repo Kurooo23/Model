@@ -2,6 +2,11 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { buildApiUrl } from '@/config/api'
+import {
+  fetchSupabaseAnalysis,
+  isSupabaseEnabled,
+  subscribeSupabaseAnalysis,
+} from '@/config/supabase'
 import { getWitaDateString } from '@/config/wita'
 import { useSystemStatusStore } from '@/stores/systemStatus'
 import NavIcon from '@/components/NavIcon.vue'
@@ -85,6 +90,7 @@ const statusTagTone = computed(() => {
 })
 
 const canTriggerRun = computed(() => {
+  if (isSupabaseEnabled) return false
   const workerReady =
     analysisPayload.value?.analyzerReady ?? analysisPayload.value?.analyzerBinaryReady
   return Boolean(
@@ -158,9 +164,11 @@ const summaryCards = computed(() => {
         note: `Tanggal ${r.targetDate || selectedDate.value}, ${selectedSessionLabel.value}.`,
       },
       {
-        name: 'File Capture Tersedia',
+        name: 'Sesi Capture Tersedia',
         value: `${capturedSessions.value.length} sesi`,
-        note: 'Foto & rekaman dari folder backend/captures/.',
+        note: isSupabaseEnabled
+          ? 'Tersimpan di Supabase (tabel capture_sessions & Storage bucket captures).'
+          : 'Foto & rekaman dari folder backend/captures/.',
       },
     ]
   }
@@ -172,25 +180,54 @@ const summaryCards = computed(() => {
       note:
         capturedSessions.value.length > 0
           ? `Sesi tercatat: ${capturedSessions.value.map((s) => `${s.sessionTime} WITA`).join(', ')}.`
-          : `Belum ada file *_foto.jpg di backend/captures/${selectedDate.value}.`,
+          : isSupabaseEnabled
+            ? `Belum ada sesi capture tersimpan di Supabase untuk tanggal ${selectedDate.value}.`
+            : `Belum ada file *_foto.jpg di backend/captures/${selectedDate.value}.`,
     },
     {
       name: 'Kesiapan Worker Python & Model RT-DETR',
-      value: analysisPayload.value
-        ? `${
-            (analysisPayload.value.analyzerReady ?? analysisPayload.value.analyzerBinaryReady)
-              ? 'Worker Python siap'
-              : 'Worker belum siap'
-          } · ${analysisPayload.value.modelExists ? 'Model .onnx tersedia' : 'Menunggu .onnx'}`
-        : '[MENUNGGU RESPON BACKEND]',
-      note: 'Inferensi dijalankan oleh worker Python (ONNX Runtime + Pillow + NumPy).',
+      value: isSupabaseEnabled
+        ? 'GitHub Actions Runner · Supabase Realtime'
+        : analysisPayload.value
+          ? `${
+              (analysisPayload.value.analyzerReady ?? analysisPayload.value.analyzerBinaryReady)
+                ? 'Worker Python siap'
+                : 'Worker belum siap'
+            } · ${analysisPayload.value.modelExists ? 'Model .onnx tersedia' : 'Menunggu .onnx'}`
+          : '[MENUNGGU RESPON BACKEND]',
+      note: isSupabaseEnabled
+        ? 'Inferensi terjadwal oleh GitHub Actions Runner (08:00, 13:00, 17:00 WITA) ke Supabase.'
+        : 'Inferensi dijalankan oleh worker Python (ONNX Runtime + Pillow + NumPy).',
     },
   ]
 })
 
 async function fetchAnalysisData() {
   analysisState.value = 'loading'
-  stateMessage.value = 'Memeriksa ketersediaan data analisis RT-DETR dari backend...'
+  stateMessage.value = isSupabaseEnabled
+    ? 'Memuat data analisis RT-DETR dari Supabase...'
+    : 'Memeriksa ketersediaan data analisis RT-DETR dari backend...'
+
+  if (isSupabaseEnabled) {
+    try {
+      await systemStatus.checkHealth()
+      const payload = await fetchSupabaseAnalysis({
+        date: selectedDate.value,
+        session: selectedSession.value,
+      })
+      analysisPayload.value = payload
+      analysisState.value = payload.status || 'empty'
+      stateMessage.value = payload.message || 'Data Supabase berhasil dimuat.'
+    } catch (err) {
+      analysisPayload.value = null
+      analysisState.value = 'error'
+      stateMessage.value =
+        err instanceof Error
+          ? `Gagal memuat data dari Supabase: ${err.message}`
+          : 'Terjadi gangguan saat memuat data dari Supabase.'
+    }
+    return
+  }
 
   await systemStatus.checkHealth()
 
@@ -274,13 +311,24 @@ function handleTabKeydown(event, index) {
   }
 }
 
+let unsubscribeRealtime = null
+
 onMounted(() => {
   systemStatus.startPolling()
   fetchAnalysisData()
+  if (isSupabaseEnabled) {
+    unsubscribeRealtime = subscribeSupabaseAnalysis(() => {
+      fetchAnalysisData()
+    })
+  }
 })
 
 onBeforeUnmount(() => {
   systemStatus.stopPolling()
+  if (unsubscribeRealtime) {
+    unsubscribeRealtime()
+    unsubscribeRealtime = null
+  }
 })
 </script>
 
