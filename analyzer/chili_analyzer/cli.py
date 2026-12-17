@@ -9,9 +9,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from chili_analyzer.cloud_worker import check_supabase_connection, run_cloud_pipeline
+from chili_analyzer.color_analysis import (
+    enrich_detections_with_grabcut,
+    render_grabcut_overlay,
+)
 from chili_analyzer.config import AnalyzerConfig
 from chili_analyzer.inference import RtDetrEngine, onnxruntime_available
-from chili_analyzer.spatiotemporal import SessionDetections, build_spatiotemporal_report
+from chili_analyzer.spatiotemporal import (
+    BoundingBox,
+    RawDetection,
+    SessionDetections,
+    build_spatiotemporal_report,
+)
 
 WITA_TZ = timezone(timedelta(hours=8))
 
@@ -293,6 +302,32 @@ def build_parser() -> argparse.ArgumentParser:
     cloud_p.add_argument("--source", type=str, default="scheduled", help="Sumber eksekusi: scheduled atau manual")
     cloud_p.add_argument("--date", type=str, default=None, help="Override tanggal WITA YYYY-MM-DD")
     cloud_p.add_argument("--session-time", type=str, default=None, help="Override jam sesi HH:MM WITA")
+    cloud_p.add_argument(
+        "--debug-dir",
+        type=Path,
+        default=None,
+        help="Simpan visualisasi 3-panel GrabCut tiap buah ke direktori lokal",
+    )
+
+    debug_p = sub.add_parser(
+        "debug-grabcut",
+        parents=[config_parent],
+        help="Uji & simpan visualisasi GrabCut + CIE L*a*b* pada 1 foto lokal tanpa perlu model ONNX",
+    )
+    debug_p.add_argument("--image", type=Path, required=True, help="Path foto cabai lokal")
+    debug_p.add_argument(
+        "--bbox",
+        type=str,
+        action="append",
+        required=True,
+        help="Koordinat ternormalisasi x1,y1,x2,y2 (boleh diulang untuk >1 buah)",
+    )
+    debug_p.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path("debug_grabcut"),
+        help="Folder keluaran gambar visualisasi (default: debug_grabcut)",
+    )
 
     return parser
 
@@ -319,11 +354,57 @@ def _cmd_cloud_run(config_path: Path | None, config: AnalyzerConfig, args: argpa
             source=args.source,
             target_date=args.date,
             session_time=args.session_time,
+            debug_dir=args.debug_dir,
         )
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2))
+    return 0
+
+
+def _cmd_debug_grabcut(config: AnalyzerConfig, args: argparse.Namespace) -> int:
+    image_path: Path = args.image
+    out_dir: Path = args.out_dir
+    if not image_path.exists():
+        print(f"File gambar tidak ditemukan: {image_path}", file=sys.stderr)
+        return 1
+
+    raw_dets: list[RawDetection] = []
+    for raw_box in args.bbox:
+        parts = [p.strip() for p in raw_box.split(",")]
+        if len(parts) != 4:
+            print(f"Format --bbox harus x1,y1,x2,y2 (dapat: {raw_box})", file=sys.stderr)
+            return 1
+        x1, y1, x2, y2 = (float(p) for p in parts)
+        raw_dets.append(
+            RawDetection(
+                class_id=0,
+                class_name="cabai",
+                maturity_index=0.0,
+                confidence=1.0,
+                bbox=BoundingBox(x1=x1, y1=y1, x2=x2, y2=y2),
+            )
+        )
+
+    enriched = enrich_detections_with_grabcut(image_path, raw_dets, config, debug_dir=out_dir)
+    overlay_path = render_grabcut_overlay(
+        image_path=image_path,
+        detections=enriched,
+        config=config,
+        output_path=out_dir / "overlay_grabcut.jpg",
+    )
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "overlayImage": str(overlay_path),
+                "debugDir": str(out_dir),
+                "results": [d.to_dict() for d in enriched],
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -347,4 +428,6 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_check_supabase()
     if args.command == "cloud-run":
         return _cmd_cloud_run(args.config, config, args)
+    if args.command == "debug-grabcut":
+        return _cmd_debug_grabcut(config, args)
     return 1

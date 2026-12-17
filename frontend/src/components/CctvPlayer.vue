@@ -1,6 +1,13 @@
 <script setup>
-import { ref, onMounted, onBeforeUnmount } from 'vue'
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 import JSMpeg from '@cycjimmy/jsmpeg-player'
+
+const STANDARD_MP_LABELS = {
+  '3840x2160': '8 MP',
+  '2560x1440': '4 MP',
+  '1920x1080': '2 MP',
+  '1280x720': '1 MP',
+}
 
 // Alamat WebSocket (lengkap dengan token) dikirim dari halaman induk
 const props = defineProps({
@@ -10,13 +17,35 @@ const props = defineProps({
 const box = ref(null) // elemen <div> tempat JSMpeg membuat <canvas>
 const status = ref('Menghubungkan ke stream kamera...')
 const statusType = ref('loading') // 'loading' | 'playing' | 'warning' | 'error'
+const resolution = ref(null) // { width, height }
 let player = null
 let connectionTimer
 
-function markPlaying() {
+const resolutionLabel = computed(() => {
+  if (!resolution.value) return ''
+  const { width, height } = resolution.value
+  const key = `${width}x${height}`
+  const mp = STANDARD_MP_LABELS[key] || `${((width * height) / 1_000_000).toFixed(1)} MP`
+  return `${width}×${height} · ${mp}`
+})
+
+function syncResolution(decoder) {
+  const video = decoder || player?.player?.video
+  const dest = video?.destination
+  const width = dest?.width || video?.width || 0
+  const height = dest?.height || video?.height || 0
+  if (width > 0 && height > 0) {
+    if (!resolution.value || resolution.value.width !== width || resolution.value.height !== height) {
+      resolution.value = { width, height }
+    }
+  }
+}
+
+function markPlaying(decoder) {
   window.clearTimeout(connectionTimer)
   status.value = ''
   statusType.value = 'playing'
+  syncResolution(decoder)
 }
 
 function start() {
@@ -35,9 +64,9 @@ function start() {
       },
       {
         audio: false,
-        videoBufferSize: 1024 * 1024,
-        onPlay: markPlaying,
-        onVideoDecode: markPlaying,
+        videoBufferSize: 4 * 1024 * 1024,
+        onPlay: () => markPlaying(),
+        onVideoDecode: (decoder) => markPlaying(decoder),
         onStalled: () => {
           status.value = 'Stream tersendat. Memeriksa koneksi kamera...'
           statusType.value = 'warning'
@@ -60,6 +89,7 @@ function start() {
 
 function stop() {
   window.clearTimeout(connectionTimer)
+  resolution.value = null
   if (player) {
     player.destroy()
     player = null
@@ -79,7 +109,7 @@ onMounted(start)
 // kalau tidak ffmpeg di backend tetap jalan.
 onBeforeUnmount(stop)
 
-defineExpose({ restart, status, statusType })
+defineExpose({ restart, status, statusType, resolution })
 </script>
 
 <template>
@@ -90,6 +120,13 @@ defineExpose({ restart, status, statusType })
       role="img"
       aria-label="Tampilan video langsung kamera CCTV tanaman cabai"
     ></div>
+    <span
+      v-if="resolutionLabel"
+      class="cctv__res mono tabular"
+      aria-label="Resolusi aliran video kamera"
+    >
+      {{ resolutionLabel }}
+    </span>
     <p
       v-if="status"
       class="cctv__status"
@@ -129,6 +166,24 @@ defineExpose({ restart, status, statusType })
   height: 100%;
 }
 
+.cctv__res {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 15;
+  padding: 3px 8px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  color: #ffffff;
+  background: rgba(15, 20, 17, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 4px;
+  pointer-events: none;
+  user-select: none;
+}
+
 .cctv__status {
   position: absolute;
   top: 12px;
@@ -157,6 +212,13 @@ defineExpose({ restart, status, statusType })
 }
 
 @media (max-width: 640px) {
+  .cctv__res {
+    top: 8px;
+    right: 8px;
+    padding: 2px 6px;
+    font-size: 0.6875rem;
+  }
+
   .cctv__status {
     top: 8px;
     left: 8px;

@@ -39,6 +39,66 @@ const tabs = [
 const report = computed(() => analysisPayload.value?.report ?? null)
 const capturedSessions = computed(() => analysisPayload.value?.capturedSessions ?? [])
 
+// Mode tampilan gambar: 'segmented' (overlay kontur GrabCut) atau 'original' (foto asli)
+const imageViewMode = ref('segmented')
+const hoveredTrack = ref(null)
+
+const activeVisualSession = computed(() => {
+  const sessions = report.value?.sessions ?? []
+  if (!sessions.length) return null
+  const matchingDate = sessions.filter((s) => s.date === selectedDate.value)
+  const pool = matchingDate.length ? matchingDate : sessions
+  return pool[pool.length - 1]
+})
+
+function resolveImageSrc(rawPath) {
+  if (!rawPath) return ''
+  if (/^https?:\/\//i.test(rawPath)) return rawPath
+  return buildApiUrl(`/captures/${String(rawPath).replace(/^\/+/, '')}`)
+}
+
+const activeVisualUrl = computed(() => {
+  const sess = activeVisualSession.value
+  if (!sess) return ''
+  if (imageViewMode.value === 'segmented' && sess.segmentedImageUrl) {
+    return resolveImageSrc(sess.segmentedImageUrl)
+  }
+  return resolveImageSrc(sess.imagePath)
+})
+
+const hasSegmentedOverlay = computed(() => Boolean(activeVisualSession.value?.segmentedImageUrl))
+
+const overlayBoxes = computed(() => {
+  const sess = activeVisualSession.value
+  const tracks = report.value?.tracks ?? []
+  if (!sess || !tracks.length) return []
+
+  const items = []
+  for (const track of tracks) {
+    const obs = (track.observations || []).find(
+      (o) => o.date === sess.date && o.sessionTime === sess.sessionTime,
+    )
+    if (!obs?.bbox) continue
+    items.push({
+      trackId: track.trackId,
+      stage: obs.stage || track.currentStage,
+      maturityIndex: obs.maturityIndex ?? track.currentMaturityIndex,
+      isAnomaly: Boolean(obs.isAnomaly || track.isAnomaly),
+      ratePerDay: track.ratePerDay,
+      estimatedDaysToRipe: track.estimatedDaysToRipe,
+      bbox: obs.bbox,
+    })
+  }
+  return items
+})
+
+function stageStrokeColor(stage, isAnomaly) {
+  if (isAnomaly || stage === 'Anomali') return '#c026d3'
+  if (stage === 'Matang') return '#dc2626'
+  if (stage === 'Setengah Matang') return '#d97706'
+  return '#16a34a'
+}
+
 const sessionOptions = computed(() => {
   const scheduledTimes = new Set(scheduledSessionOptions.map((o) => o.value))
   const manualTimes = []
@@ -112,12 +172,12 @@ const schemaColumns = computed(() => {
       { key: 'trackId', label: 'ID Objek Cabai' },
       { key: 'initialStage', label: 'Fase Awal' },
       { key: 'currentStage', label: 'Fase Terbaru' },
-      { key: 'ratePerDay', label: 'Laju Perubahan (per hari)' },
+      { key: 'ratePerDay', label: 'Laju Perubahan (indeks/hari)' },
       { key: 'estimatedDaysToRipe', label: 'Estimasi Panen (hari)' },
     ]
   }
   return [
-    { key: 'stageClass', label: 'Kelas Kematangan RT-DETR' },
+    { key: 'stageClass', label: 'Fase Kematangan (Color Index)' },
     { key: 'objectCount', label: 'Jumlah Objek Terdeteksi' },
     { key: 'avgConfidence', label: 'Rata-rata Skor Kepercayaan' },
   ]
@@ -146,14 +206,14 @@ const summaryCards = computed(() => {
           name: 'Rata-rata Laju Perubahan Kematangan',
           value:
             typeof r.averageRatePerDay === 'number'
-              ? `${r.averageRatePerDay.toFixed(3)} / hari`
+              ? `${r.averageRatePerDay.toFixed(2)} indeks / hari`
               : 'Belum cukup pengamatan (>= 2 sesi)',
-          note: 'Dihitung dengan regresi linear (OLS) pada indeks kematangan 0.0 sampai 1.0.',
+          note: 'Dihitung dari laju perubahan Indeks Kematangan Kromatik Im (Color Index CIE L*a*b*, Mao dkk., 2025) menuju ambang panen optimum Im ≥ 40.',
         },
         {
           name: 'Total Track Dievaluasi',
           value: String(r.totalTracks ?? 0),
-          note: 'Setiap track mencocokkan buah cabai antar sesi berdasarkan IoU & jarak centroid.',
+          note: 'Setiap track mencocokkan buah cabai antar sesi berdasarkan IoU & jarak centroid (buah anomali dikecualikan dari prediksi).',
         },
       ]
     }
@@ -446,6 +506,97 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <div v-if="activeVisualUrl" class="visual-section">
+        <div class="visual-section__head">
+          <div>
+            <h3 class="schema-section__title">
+              Visualisasi Segmentasi GrabCut &amp; Overlay Interaktif
+            </h3>
+            <p class="visual-section__caption">
+              Sesi {{ activeVisualSession?.date }} pukul {{ activeVisualSession?.sessionTime }} WITA
+              · Arahkan kursor ke kotak buah cabai untuk melihat ID, indeks kematangan (Iₘ), dan
+              estimasi panen.
+            </p>
+          </div>
+          <div class="visual-toggle" role="group" aria-label="Mode tampilan citra">
+            <button
+              type="button"
+              class="toggle-pill"
+              :class="{ 'toggle-pill--active': imageViewMode === 'segmented' && hasSegmentedOverlay }"
+              :disabled="!hasSegmentedOverlay"
+              @click="imageViewMode = 'segmented'"
+            >
+              Kontur GrabCut
+            </button>
+            <button
+              type="button"
+              class="toggle-pill"
+              :class="{ 'toggle-pill--active': imageViewMode === 'original' || !hasSegmentedOverlay }"
+              @click="imageViewMode = 'original'"
+            >
+              Foto Asli
+            </button>
+          </div>
+        </div>
+
+        <div class="visual-stage" @mouseleave="hoveredTrack = null">
+          <img
+            :src="activeVisualUrl"
+            :alt="`Visualisasi deteksi dan segmentasi GrabCut sesi ${activeVisualSession?.date} ${activeVisualSession?.sessionTime}`"
+            class="visual-stage__img"
+          />
+          <svg
+            v-if="overlayBoxes.length"
+            class="visual-stage__svg"
+            viewBox="0 0 1000 1000"
+            preserveAspectRatio="none"
+            aria-label="Lapisan kotak deteksi buah cabai interaktif"
+          >
+            <rect
+              v-for="item in overlayBoxes"
+              :key="item.trackId"
+              :x="item.bbox.x1 * 1000"
+              :y="item.bbox.y1 * 1000"
+              :width="Math.max(4, (item.bbox.x2 - item.bbox.x1) * 1000)"
+              :height="Math.max(4, (item.bbox.y2 - item.bbox.y1) * 1000)"
+              :stroke="stageStrokeColor(item.stage, item.isAnomaly)"
+              stroke-width="3"
+              fill="transparent"
+              class="visual-stage__box"
+              tabindex="0"
+              @mouseenter="hoveredTrack = item"
+              @focus="hoveredTrack = item"
+            />
+          </svg>
+
+          <div v-if="hoveredTrack" class="visual-tooltip" role="status">
+            <p class="visual-tooltip__id mono">{{ hoveredTrack.trackId }}</p>
+            <p class="visual-tooltip__row">
+              <span>Fase:</span> <strong>{{ hoveredTrack.stage }}</strong>
+            </p>
+            <p class="visual-tooltip__row tabular">
+              <span>Indeks Kematangan (Iₘ):</span>
+              <strong>{{ Number(hoveredTrack.maturityIndex ?? 0).toFixed(2) }}</strong>
+            </p>
+            <p v-if="!hoveredTrack.isAnomaly" class="visual-tooltip__row tabular">
+              <span>Estimasi Panen (Iₘ ≥ 40):</span>
+              <strong>
+                {{
+                  typeof hoveredTrack.estimatedDaysToRipe === 'number'
+                    ? hoveredTrack.estimatedDaysToRipe === 0
+                      ? 'Siap Panen'
+                      : `${hoveredTrack.estimatedDaysToRipe.toFixed(1)} hari`
+                    : 'Butuh ≥ 2 sesi'
+                }}
+              </strong>
+            </p>
+            <p v-else class="visual-tooltip__row">
+              <span>Status:</span> <strong>Anomali (dikecualikan dari estimasi)</strong>
+            </p>
+          </div>
+        </div>
+      </div>
+
       <div class="schema-section">
         <h3 class="schema-section__title">
           {{ report ? 'Ringkasan Parameter Terukur' : 'Status Kesiapan Data & Parameter' }}
@@ -494,9 +645,11 @@ onBeforeUnmount(() => {
                 <td data-label="Fase Terbaru">{{ track.currentStage }}</td>
                 <td data-label="Laju Perubahan" class="tabular">
                   {{
-                    typeof track.ratePerDay === 'number'
-                      ? `${track.ratePerDay.toFixed(3)} / hari`
-                      : 'Butuh >= 2 sesi'
+                    track.isAnomaly
+                      ? 'Anomali (dikecualikan)'
+                      : typeof track.ratePerDay === 'number'
+                        ? `${track.ratePerDay.toFixed(2)} indeks / hari`
+                        : 'Butuh >= 2 sesi'
                   }}
                 </td>
                 <td data-label="Estimasi Panen" class="tabular">
@@ -689,6 +842,111 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.visual-section {
+  margin-bottom: 22px;
+}
+
+.visual-section__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.visual-section__caption {
+  margin: 2px 0 0;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+
+.visual-toggle {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.toggle-pill {
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-page);
+  color: var(--text-primary);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.toggle-pill--active {
+  background: var(--color-core);
+  border-color: var(--color-core);
+  color: #ffffff;
+}
+
+.toggle-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.visual-stage {
+  position: relative;
+  width: 100%;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  background: #111827;
+}
+
+.visual-stage__img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.visual-stage__svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.visual-stage__box {
+  pointer-events: all;
+  cursor: pointer;
+}
+
+.visual-stage__box:hover,
+.visual-stage__box:focus {
+  fill: rgba(255, 255, 255, 0.16);
+  outline: none;
+}
+
+.visual-tooltip {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  background: rgba(17, 24, 39, 0.92);
+  color: #f9fafb;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 0.875rem;
+  min-width: 220px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.visual-tooltip__id {
+  margin: 0 0 4px;
+  font-weight: 700;
+  color: #86efac;
+}
+
+.visual-tooltip__row {
+  margin: 2px 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .schema-section__title {

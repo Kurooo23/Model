@@ -10,25 +10,25 @@ const pipelineSteps = [
   },
   {
     step: 'Tahap 2',
-    name: 'Pengambilan Data Terjadwal (Capture)',
+    name: 'Pencuplikan Citra Terjadwal (4 MP · 2560×1440)',
     detail:
-      'Penjadwal backend mengambil 1 foto (.jpg) dan video 30 detik (.mp4) secara otomatis setiap pukul 08:00, 13:00, dan 17:00 WITA.',
-    status: 'Aktif di backend',
+      'Penjadwalan berjalan 3 kali sehari (08:00, 13:00, dan 17:00 WITA) dengan cuplikan 30 detik/sesi untuk memilih 1 bingkai terbaik (variansi Laplacian tertinggi) pada resolusi asli kamera 4 MP (2560×1440).',
+    status: 'Aktif di backend & GitHub Actions',
     tone: 'ok',
   },
   {
     step: 'Tahap 3',
-    name: 'Deteksi Objek Cabai Berbasis RT-DETR (Worker Python)',
+    name: 'Deteksi RT-DETR (1 Kelas) & Segmentasi GrabCut',
     detail:
-      'Worker chili-analyzer (Python + ONNX Runtime + Pillow + NumPy) memproses foto hasil capture secara multi-thread menggunakan model RT-DETR (.onnx).',
+      'Worker chili-analyzer (ONNX Runtime CPU, 640×640 + masking ROI) melokalisasi seluruh buah cabai rawit, lalu menerapkan auto white balance, segmentasi GrabCut (K=5) + morfologi, dan filter anomali L*.',
     status: 'Kerangka siap, menunggu .onnx',
     tone: 'warn',
   },
   {
     step: 'Tahap 4',
-    name: 'Analisis Spasio-Temporal dan Estimasi Laju Kematangan',
+    name: 'Analisis Spasio-Temporal & Color Index CIE L*a*b*',
     detail:
-      'Objek cabai dilacak lintas sesi dan hari berdasarkan IoU serta jarak centroid, lalu dihitung laju perubahan kematangan dan estimasi waktu panen.',
+      'Objek cabai dilacak antar-sesi, dihitung Indeks Kematangan Kromatik Im = (1000·a*)/(L*·b*) dengan fase Mentah (<0), Setengah Matang (0–<40), dan Matang (≥40), serta estimasi sisa hari panen (Itarget = 40).',
     status: 'Terintegrasi di backend & frontend',
     tone: 'ok',
   },
@@ -49,7 +49,7 @@ const pipelineSteps = [
       <h2 id="thesis-heading" class="panel__title">Judul dan Fokus Penelitian</h2>
       <p class="thesis-card__title">
         Pengembangan Sistem Visi Komputer Cerdas Berbasis RT-DETR untuk Analisis Spasio-Temporal
-        dan Estimasi Laju Perubahan Kematangan Cabai
+        dan Estimasi Laju Perubahan Kematangan Cabai Rawit
       </p>
       <p class="thesis-card__body">
         Sistem ini dirancang untuk membantu pemantauan pertumbuhan dan perubahan warna kematangan

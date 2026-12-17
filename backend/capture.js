@@ -8,8 +8,8 @@ const { spawn } = require('child_process');
 
 const WITA_OFFSET_MS = 8 * 60 * 60 * 1000; // WITA = UTC+8, tanpa daylight saving
 const VALID_MODES = new Set(['both', 'photo', 'video']);
-const DEFAULT_CAPTURE_WIDTH = 1920;
-const DEFAULT_CAPTURE_HEIGHT = 1080;
+const DEFAULT_CAPTURE_WIDTH = 0;
+const DEFAULT_CAPTURE_HEIGHT = 0;
 
 function resolveTargetDimensions(width = DEFAULT_CAPTURE_WIDTH, height = DEFAULT_CAPTURE_HEIGHT) {
   const w = Number(width);

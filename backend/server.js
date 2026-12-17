@@ -31,8 +31,9 @@ const {
   CORS_ORIGIN = '*',
   CAPTURE_TIMES = '08:00,13:00,17:00',
   CAPTURE_DURATION = '30',
-  CAPTURE_WIDTH = '1920',
-  CAPTURE_HEIGHT = '1080',
+  CAPTURE_WIDTH = '0',
+  CAPTURE_HEIGHT = '0',
+  STREAM_BITRATE = '6000k',
   CAPTURE_ON_START,
   CAPTURE_ON_START_GAP_MIN = '10',
 } = process.env;
@@ -198,7 +199,8 @@ function startFfmpeg() {
     '-i', rtspUrl,                 // sumber: kamera
     '-f', 'mpegts',                // format keluaran yang dipahami JSMpeg
     '-codec:v', 'mpeg1video',      // codec video yang dipahami JSMpeg
-    '-b:v', '1000k',               // bitrate video; naikkan untuk kualitas lebih baik
+    '-b:v', STREAM_BITRATE,        // bitrate video live preview browser
+    '-qmin', '2',
     '-r', '25',                    // MPEG-1 hanya mendukung 24/25/30/50/60 fps, jangan diganti 20
     '-bf', '0',                    // tanpa B-frame, wajib untuk JSMpeg
     '-an',                         // buang audio
@@ -213,7 +215,9 @@ function startFfmpeg() {
       log(`Video mulai mengalir ke browser (${detik()} dtk setelah ffmpeg jalan)`);
     }
     for (const client of wss.clients) {
-      if (client.readyState === 1) client.send(chunk); // 1 = OPEN
+      if (client.readyState === 1 && client.bufferedAmount < 4 * 1024 * 1024) {
+        client.send(chunk); // 1 = OPEN
+      }
     }
   });
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from chili_analyzer.color_analysis import apply_polygon_roi, enrich_detections_with_grabcut
 from chili_analyzer.config import AnalyzerConfig
 from chili_analyzer.spatiotemporal import BoundingBox, RawDetection
 
@@ -28,11 +29,20 @@ def onnxruntime_available() -> bool:
         return False
 
 
-def preprocess_image(path: Path, target_w: int, target_h: int) -> np.ndarray:
-    """Memuat gambar RGB, resize bilinear ke (target_w x target_h), dan ubah ke NCHW float32 [0.0, 1.0]."""
+def preprocess_image(
+    path: Path,
+    target_w: int,
+    target_h: int,
+    roi_polygon: list[tuple[float, float]] | None = None,
+) -> np.ndarray:
+    """Memuat gambar RGB, terapkan polygon ROI (jika diatur), resize ke (target_w x target_h), lalu NCHW float32 [0.0, 1.0]."""
     try:
         with Image.open(path) as img:
             rgb = img.convert("RGB")
+            if roi_polygon and len(roi_polygon) >= 3:
+                rgb_arr = np.asarray(rgb, dtype=np.uint8)
+                bgr_masked = apply_polygon_roi(rgb_arr[:, :, ::-1].copy(), roi_polygon)
+                rgb = Image.fromarray(bgr_masked[:, :, ::-1])
             resized = rgb.resize((target_w, target_h), Image.Resampling.BILINEAR)
             arr = np.asarray(resized, dtype=np.float32) / 255.0
     except OSError as exc:
@@ -173,23 +183,30 @@ class RtDetrEngine:
 
         self.input_name = self.session.get_inputs()[0].name
 
+    def predict(self, image_path: Path) -> list[RawDetection]:
+        """Menjalankan inferensi RT-DETR + GrabCut/CIE L*a*b* pada satu citra."""
+        return self.predict_batch([image_path])[0]
+
     def predict_batch(self, image_paths: list[Path]) -> list[list[RawDetection]]:
         if not image_paths:
             return []
 
         w = self.config.input_width
         h = self.config.input_height
+        roi = self.config.roi_polygon
         workers = min(self.config.effective_threads(), len(image_paths))
 
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            inputs = list(pool.map(lambda p: preprocess_image(p, w, h), image_paths))
+            inputs = list(pool.map(lambda p: preprocess_image(p, w, h, roi), image_paths))
 
         results: list[list[RawDetection]] = []
-        for tensor in inputs:
+        for img_path, tensor in zip(image_paths, inputs, strict=True):
             try:
                 outputs = self.session.run(None, {self.input_name: tensor})
             except Exception as exc:
                 raise RuntimeError(f"Gagal menjalankan inferensi RT-DETR: {exc}") from exc
-            results.append(parse_rtdetr_outputs(outputs, self.config))
+            raw_dets = parse_rtdetr_outputs(outputs, self.config)
+            if self.config.enable_grabcut_color and raw_dets:
+                raw_dets = enrich_detections_with_grabcut(img_path, raw_dets, self.config)
+            results.append(raw_dets)
         return results
-

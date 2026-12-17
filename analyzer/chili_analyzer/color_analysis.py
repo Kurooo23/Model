@@ -1,0 +1,503 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from chili_analyzer.config import AnalyzerConfig
+from chili_analyzer.spatiotemporal import BoundingBox, RawDetection
+
+
+def _import_cv2():
+    try:
+        import cv2
+    except ImportError as exc:
+        raise RuntimeError(
+            "Paket 'opencv-python-headless' belum terpasang. "
+            "Jalankan `pip install -r requirements.txt` di folder analyzer."
+        ) from exc
+    return cv2
+
+
+@dataclass(frozen=True)
+class ColorAnalysisResult:
+    stage: str
+    stage_class_id: int
+    maturity_index: float
+    l_star_avg: float
+    a_star_avg: float
+    b_star_avg: float
+    dark_pixel_ratio: float
+    is_anomaly: bool
+    foreground_pixels: int
+
+
+@dataclass(frozen=True)
+class GrabCutSegmentDetail:
+    crop_bgr: np.ndarray
+    fg_mask: np.ndarray
+    crop_box_px: tuple[int, int, int, int]  # (cx1, cy1, cx2, cy2) di frame asli
+    inner_rect_px: tuple[int, int, int, int]  # (rx, ry, rw, rh) relatif terhadap crop
+
+
+STAGE_COLORS_BGR: dict[str, tuple[int, int, int]] = {
+    "Mentah": (70, 210, 90),
+    "Setengah Matang": (20, 180, 255),
+    "Matang": (50, 60, 240),
+    "Anomali": (210, 70, 210),
+}
+
+
+def apply_polygon_roi(
+    image_bgr: np.ndarray,
+    roi_polygon: list[tuple[float, float]],
+) -> np.ndarray:
+    """Menutup area di luar poligon ROI (koordinat ternormalisasi 0..1) menjadi hitam."""
+    if len(roi_polygon) < 3:
+        return image_bgr
+
+    cv2 = _import_cv2()
+    h, w = image_bgr.shape[:2]
+    pts = np.array(
+        [[int(round(px * w)), int(round(py * h))] for px, py in roi_polygon],
+        dtype=np.int32,
+    )
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(mask, [pts], 255)
+    return cv2.bitwise_and(image_bgr, image_bgr, mask=mask)
+
+
+def auto_white_balance(image_bgr: np.ndarray) -> np.ndarray:
+    """Gray-World Auto White Balance untuk meredam pergeseran suhu warna pagi/siang/sore."""
+    if image_bgr.size == 0:
+        return image_bgr
+
+    img_f = image_bgr.astype(np.float32)
+    channel_means = img_f.mean(axis=(0, 1))
+    gray_mean = float(channel_means.mean())
+    if gray_mean <= 1e-6:
+        return image_bgr
+
+    scales = np.where(channel_means > 1e-6, gray_mean / channel_means, 1.0)
+    scales = np.clip(scales, 0.5, 2.0)
+    balanced = np.clip(img_f * scales[np.newaxis, np.newaxis, :], 0.0, 255.0)
+    return balanced.astype(np.uint8)
+
+
+def segment_chili_grabcut_detailed(
+    image_bgr: np.ndarray,
+    bbox: BoundingBox,
+    margin_ratio: float = 0.15,
+    iter_count: int = 5,
+    morph_kernel_size: int = 3,
+) -> GrabCutSegmentDetail:
+    """Memotong citra di sekitar bounding box (+margin), lalu menjalankan GrabCut + morfologi."""
+    cv2 = _import_cv2()
+    img_h, img_w = image_bgr.shape[:2]
+
+    bx1 = max(0, min(img_w - 1, int(round(bbox.x1 * img_w))))
+    by1 = max(0, min(img_h - 1, int(round(bbox.y1 * img_h))))
+    bx2 = max(bx1 + 1, min(img_w, int(round(bbox.x2 * img_w))))
+    by2 = max(by1 + 1, min(img_h, int(round(bbox.y2 * img_h))))
+
+    bw = max(1, bx2 - bx1)
+    bh = max(1, by2 - by1)
+    pad_x = max(2, int(round(bw * margin_ratio)))
+    pad_y = max(2, int(round(bh * margin_ratio)))
+
+    cx1 = max(0, bx1 - pad_x)
+    cy1 = max(0, by1 - pad_y)
+    cx2 = min(img_w, bx2 + pad_x)
+    cy2 = min(img_h, by2 + pad_y)
+
+    crop = image_bgr[cy1:cy2, cx1:cx2]
+    crop_h, crop_w = crop.shape[:2]
+
+    rect_x = max(1, bx1 - cx1)
+    rect_y = max(1, by1 - cy1)
+    rect_w = max(1, min(crop_w - rect_x - 1, bw))
+    rect_h = max(1, min(crop_h - rect_y - 1, bh))
+
+    if crop_h < 6 or crop_w < 6 or rect_w < 2 or rect_h < 2:
+        fallback_mask = np.ones((crop_h, crop_w), dtype=np.uint8)
+        return GrabCutSegmentDetail(
+            crop_bgr=crop,
+            fg_mask=fallback_mask,
+            crop_box_px=(cx1, cy1, cx2, cy2),
+            inner_rect_px=(rect_x, rect_y, rect_w, rect_h),
+        )
+
+    gc_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+    bgd_model = np.zeros((1, 65), dtype=np.float64)
+    fgd_model = np.zeros((1, 65), dtype=np.float64)
+
+    try:
+        cv2.grabCut(
+            crop,
+            gc_mask,
+            (rect_x, rect_y, rect_w, rect_h),
+            bgd_model,
+            fgd_model,
+            max(1, iter_count),
+            cv2.GC_INIT_WITH_RECT,
+        )
+        fg_mask = np.where(
+            (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
+            1,
+            0,
+        ).astype(np.uint8)
+    except cv2.error:
+        fg_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+        fg_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = 1
+
+    # Rapikan kontur masker biner dengan operasi morfologi (opening lalu closing)
+    if morph_kernel_size >= 3:
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (morph_kernel_size, morph_kernel_size)
+        )
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
+
+    if int(fg_mask.sum()) == 0:
+        fg_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = 1
+
+    return GrabCutSegmentDetail(
+        crop_bgr=crop,
+        fg_mask=fg_mask,
+        crop_box_px=(cx1, cy1, cx2, cy2),
+        inner_rect_px=(rect_x, rect_y, rect_w, rect_h),
+    )
+
+
+def segment_chili_grabcut(
+    image_bgr: np.ndarray,
+    bbox: BoundingBox,
+    margin_ratio: float = 0.15,
+    iter_count: int = 5,
+    morph_kernel_size: int = 3,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Wrapper ringkas mengembalikan (crop_bgr, binary_mask_uint8)."""
+    detail = segment_chili_grabcut_detailed(
+        image_bgr,
+        bbox,
+        margin_ratio=margin_ratio,
+        iter_count=iter_count,
+        morph_kernel_size=morph_kernel_size,
+    )
+    return detail.crop_bgr, detail.fg_mask
+
+
+def classify_maturity_stage(
+    maturity_index: float,
+    is_anomaly: bool,
+    unripe_threshold_index: float = 0.0,
+    harvest_target_index: float = 40.0,
+) -> tuple[int, str]:
+    """Memetakan Indeks Kematangan Kromatik Im (Color Index, Mao dkk., 2025) ke fase cabai rawit:
+    - Mentah (Unripe/Green): Im < 0
+    - Setengah Matang (Breaker/Turning): 0 <= Im < 40
+    - Matang (Ripe/Red): Im >= 40
+    """
+    if is_anomaly:
+        return 3, "Anomali"
+    if maturity_index < unripe_threshold_index:
+        return 0, "Mentah"
+    if maturity_index < harvest_target_index:
+        return 1, "Setengah Matang"
+    return 2, "Matang"
+
+
+def compute_color_index(l_star_avg: float, a_star_avg: float, b_star_avg: float) -> float:
+    """Persamaan (2.3) Proposal TA (Mao dkk., 2025): Im = (1000 * a*_avg) / (L*_avg * b*_avg)."""
+    denom = l_star_avg * b_star_avg
+    if abs(denom) < 1e-6:
+        denom = 1e-6 if denom >= 0.0 else -1e-6
+    return round((1000.0 * a_star_avg) / denom, 2)
+
+
+def _evaluate_masked_lab(
+    crop_bgr: np.ndarray,
+    fg_mask: np.ndarray,
+    config: AnalyzerConfig,
+) -> ColorAnalysisResult:
+    cv2 = _import_cv2()
+    lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    fg_pixels = lab[fg_mask == 1]
+    pixel_count = int(fg_pixels.shape[0])
+
+    if pixel_count == 0:
+        return ColorAnalysisResult(
+            stage="Mentah",
+            stage_class_id=0,
+            maturity_index=0.0,
+            l_star_avg=0.0,
+            a_star_avg=0.0,
+            b_star_avg=0.0,
+            dark_pixel_ratio=0.0,
+            is_anomaly=False,
+            foreground_pixels=0,
+        )
+
+    # Konversi skala OpenCV 8-bit LAB ke skala standar CIE L*a*b* (Persamaan 2.2)
+    l_star = fg_pixels[:, 0] * (100.0 / 255.0)
+    a_star = fg_pixels[:, 1] - 128.0
+    b_star = fg_pixels[:, 2] - 128.0
+
+    l_star_avg = float(l_star.mean())
+    a_star_avg = float(a_star.mean())
+    b_star_avg = float(b_star.mean())
+
+    dark_ratio = float(np.mean(l_star < config.anomaly_l_threshold))
+    is_anomaly = dark_ratio >= config.anomaly_dark_ratio_threshold
+
+    # Persamaan (2.3): Color Index CIE L*a*b* (Mao dkk., 2025)
+    maturity_index = compute_color_index(l_star_avg, a_star_avg, b_star_avg)
+
+    stage_class_id, stage = classify_maturity_stage(
+        maturity_index=maturity_index,
+        is_anomaly=is_anomaly,
+        unripe_threshold_index=config.unripe_threshold_index,
+        harvest_target_index=config.harvest_target_index,
+    )
+
+    return ColorAnalysisResult(
+        stage=stage,
+        stage_class_id=stage_class_id,
+        maturity_index=maturity_index,
+        l_star_avg=round(l_star_avg, 3),
+        a_star_avg=round(a_star_avg, 3),
+        b_star_avg=round(b_star_avg, 3),
+        dark_pixel_ratio=round(dark_ratio, 3),
+        is_anomaly=is_anomaly,
+        foreground_pixels=pixel_count,
+    )
+
+
+def analyze_chili_color(
+    balanced_bgr: np.ndarray,
+    bbox: BoundingBox,
+    config: AnalyzerConfig,
+) -> ColorAnalysisResult:
+    """Menjalankan GrabCut + Morfologi -> Cek Anomali (L*) -> CIE L*a*b* Color Index (Im)."""
+    detail = segment_chili_grabcut_detailed(
+        balanced_bgr,
+        bbox,
+        margin_ratio=config.grabcut_margin_ratio,
+        iter_count=config.grabcut_iterations,
+        morph_kernel_size=config.morph_kernel_size,
+    )
+    return _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config)
+
+
+def render_grabcut_debug_panel(
+    detail: GrabCutSegmentDetail,
+    color_res: ColorAnalysisResult,
+    output_path: Path,
+    panel_size: int = 240,
+) -> Path:
+    """Menyimpan panel perbandingan 3 kolom: Crop (+BBox) | Masker GrabCut | Kulit Cabai Murni."""
+    cv2 = _import_cv2()
+
+    crop_with_box = detail.crop_bgr.copy()
+    rx, ry, rw, rh = detail.inner_rect_px
+    cv2.rectangle(crop_with_box, (rx, ry), (rx + rw, ry + rh), (0, 230, 80), 2)
+
+    mask_vis = cv2.cvtColor((detail.fg_mask * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    fg_only = cv2.bitwise_and(detail.crop_bgr, detail.crop_bgr, mask=detail.fg_mask)
+
+    def _fit_square(img: np.ndarray) -> np.ndarray:
+        h, w = img.shape[:2]
+        scale = min(panel_size / max(w, 1), panel_size / max(h, 1))
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_NEAREST)
+        canvas = np.full((panel_size, panel_size, 3), 24, dtype=np.uint8)
+        ox = (panel_size - nw) // 2
+        oy = (panel_size - nh) // 2
+        canvas[oy : oy + nh, ox : ox + nw] = resized
+        return canvas
+
+    p1 = _fit_square(crop_with_box)
+    p2 = _fit_square(mask_vis)
+    p3 = _fit_square(fg_only)
+
+    header_h = 34
+    footer_h = 44
+    gap = 8
+    total_w = panel_size * 3 + gap * 4
+    total_h = header_h + panel_size + footer_h + gap * 2
+
+    board = np.full((total_h, total_w, 3), 18, dtype=np.uint8)
+    titles = ["1. Crop + White Balance", "2. Masker GrabCut", "3. Kulit Cabai Murni"]
+    for idx, (panel, title) in enumerate(zip((p1, p2, p3), titles, strict=True)):
+        x0 = gap + idx * (panel_size + gap)
+        board[header_h : header_h + panel_size, x0 : x0 + panel_size] = panel
+        cv2.putText(
+            board,
+            title,
+            (x0 + 4, 23),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (235, 235, 235),
+            1,
+            cv2.LINE_AA,
+        )
+
+    stage_color = STAGE_COLORS_BGR.get(color_res.stage, (255, 255, 255))
+    footer_y = header_h + panel_size + 30
+    summary_text = (
+        f"Fase: {color_res.stage} | Im: {color_res.maturity_index:.2f} | "
+        f"L*:{color_res.l_star_avg:.1f} a*:{color_res.a_star_avg:.1f} b*:{color_res.b_star_avg:.1f} | "
+        f"Px: {color_res.foreground_pixels}"
+    )
+    cv2.putText(
+        board,
+        summary_text,
+        (gap + 4, footer_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.52,
+        stage_color,
+        1,
+        cv2.LINE_AA,
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(output_path), board, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    return output_path
+
+
+def render_grabcut_overlay(
+    image_path: Path,
+    detections: list[RawDetection],
+    config: AnalyzerConfig,
+    output_path: Path,
+    debug_dir: Path | None = None,
+) -> Path:
+    """Merender foto full-frame dengan kontur hasil GrabCut + label kematangan tiap buah."""
+    cv2 = _import_cv2()
+    image_bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    if image_bgr is None:
+        raise RuntimeError(f"Gagal membaca citra {image_path} untuk visualisasi GrabCut.")
+
+    balanced_bgr = auto_white_balance(image_bgr)
+    overlay = image_bgr.copy()
+    img_h, img_w = overlay.shape[:2]
+
+    # Gambar batas ROI jika dikonfigurasi
+    if len(config.roi_polygon) >= 3:
+        pts = np.array(
+            [[int(round(px * img_w)), int(round(py * img_h))] for px, py in config.roi_polygon],
+            dtype=np.int32,
+        )
+        cv2.polylines(overlay, [pts], isClosed=True, color=(255, 220, 40), thickness=2)
+
+    for idx, det in enumerate(detections, start=1):
+        detail = segment_chili_grabcut_detailed(
+            balanced_bgr,
+            det.bbox,
+            margin_ratio=config.grabcut_margin_ratio,
+            iter_count=config.grabcut_iterations,
+            morph_kernel_size=config.morph_kernel_size,
+        )
+        color_res = _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config)
+        stage_color = STAGE_COLORS_BGR.get(color_res.stage, (0, 255, 0))
+
+        cx1, cy1, cx2, cy2 = detail.crop_box_px
+        roi_slice = overlay[cy1:cy2, cx1:cx2]
+        mask_bool = detail.fg_mask == 1
+
+        # Highlight semi-transparan di dalam area kulit cabai hasil GrabCut
+        tint = np.zeros_like(roi_slice)
+        tint[:] = stage_color
+        blended = cv2.addWeighted(roi_slice, 0.72, tint, 0.28, 0)
+        roi_slice[mask_bool] = blended[mask_bool]
+
+        # Garis kontur tegas hasil GrabCut
+        contours, _ = cv2.findContours(
+            detail.fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        cv2.drawContours(roi_slice, contours, -1, stage_color, 2)
+
+        # Label singkat di atas kotak buah
+        bx1 = max(0, min(img_w - 1, int(round(det.bbox.x1 * img_w))))
+        by1 = max(0, min(img_h - 1, int(round(det.bbox.y1 * img_h))))
+        label = (
+            f"#{idx} Anomali"
+            if color_res.is_anomaly
+            else f"#{idx} {color_res.stage} (Im={color_res.maturity_index:.1f})"
+        )
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+        ly1 = max(0, by1 - th - 8)
+        cv2.rectangle(overlay, (bx1, ly1), (min(img_w - 1, bx1 + tw + 8), ly1 + th + 8), (18, 18, 18), -1)
+        cv2.putText(
+            overlay,
+            label,
+            (bx1 + 4, ly1 + th + 4),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            stage_color,
+            1,
+            cv2.LINE_AA,
+        )
+
+        if debug_dir is not None:
+            render_grabcut_debug_panel(
+                detail=detail,
+                color_res=color_res,
+                output_path=debug_dir / f"chili_{idx:02d}_grabcut.jpg",
+            )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(output_path), overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    return output_path
+
+
+def enrich_detections_with_grabcut(
+    image_path: Path,
+    detections: list[RawDetection],
+    config: AnalyzerConfig,
+    debug_dir: Path | None = None,
+) -> list[RawDetection]:
+    """Menjalankan Auto White Balance + GrabCut + Morfologi + CIE L*a*b* pada setiap bbox."""
+    if not detections:
+        return []
+
+    cv2 = _import_cv2()
+    image_bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    if image_bgr is None:
+        raise RuntimeError(f"Gagal membaca citra {image_path} untuk segmentasi GrabCut.")
+
+    balanced_bgr = auto_white_balance(image_bgr)
+    enriched: list[RawDetection] = []
+
+    for idx, det in enumerate(detections, start=1):
+        detail = segment_chili_grabcut_detailed(
+            balanced_bgr,
+            det.bbox,
+            margin_ratio=config.grabcut_margin_ratio,
+            iter_count=config.grabcut_iterations,
+            morph_kernel_size=config.morph_kernel_size,
+        )
+        color = _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config)
+        if debug_dir is not None:
+            render_grabcut_debug_panel(
+                detail=detail,
+                color_res=color,
+                output_path=debug_dir / f"chili_{idx:02d}_grabcut.jpg",
+            )
+        enriched.append(
+            RawDetection(
+                class_id=color.stage_class_id,
+                class_name=color.stage,
+                maturity_index=color.maturity_index,
+                confidence=det.confidence,
+                bbox=det.bbox,
+                is_anomaly=color.is_anomaly,
+                l_star_avg=color.l_star_avg,
+                a_star_avg=color.a_star_avg,
+                b_star_avg=color.b_star_avg,
+            )
+        )
+
+    return enriched

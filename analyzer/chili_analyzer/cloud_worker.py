@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from chili_analyzer.color_analysis import render_grabcut_overlay
 from chili_analyzer.config import AnalyzerConfig
 from chili_analyzer.inference import RtDetrEngine
 from chili_analyzer.spatiotemporal import (
@@ -73,8 +74,11 @@ def capture_best_frame_rtsp(
     output_path: Path,
     duration_sec: int = 30,
     sample_interval_sec: float = 0.5,
+    target_width: int = 0,
+    target_height: int = 0,
 ) -> Path:
-    """Mencuplik aliran RTSP selama duration_sec dan memilih 1 frame paling tajam (Laplacian variance)."""
+    """Mencuplik aliran RTSP selama duration_sec dan memilih 1 frame paling tajam (Laplacian variance).
+    Default target_width/target_height = 0 (pertahankan resolusi asli kamera, mis. 4 MP 2560x1440)."""
     cv2 = _import_cv2()
     os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
@@ -117,6 +121,12 @@ def capture_best_frame_rtsp(
 
     if best_frame is None:
         raise RuntimeError("Tidak ada frame valid yang berhasil dibaca dari stream RTSP.")
+
+    if target_width > 0 and target_height > 0:
+        fh, fw = best_frame.shape[:2]
+        if fw != target_width or fh != target_height:
+            interp = cv2.INTER_AREA if (fw > target_width or fh > target_height) else cv2.INTER_LINEAR
+            best_frame = cv2.resize(best_frame, (target_width, target_height), interpolation=interp)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ok_write = cv2.imwrite(
@@ -172,7 +182,7 @@ def _load_historical_sessions(
     obs_resp = (
         client.table("chili_observations")
         .select(
-            "session_id, class_id, stage, maturity_index, confidence, bbox_x1, bbox_y1, bbox_x2, bbox_y2"
+            "session_id, class_id, stage, maturity_index, confidence, bbox_x1, bbox_y1, bbox_x2, bbox_y2, is_anomaly"
         )
         .lte("capture_date", target_date)
         .execute()
@@ -192,6 +202,7 @@ def _load_historical_sessions(
                     x2=float(row["bbox_x2"]),
                     y2=float(row["bbox_y2"]),
                 ),
+                is_anomaly=bool(row.get("is_anomaly", False)),
             )
         )
 
@@ -236,6 +247,7 @@ def run_cloud_pipeline(
     source: str = "scheduled",
     target_date: str | None = None,
     session_time: str | None = None,
+    debug_dir: Path | None = None,
 ) -> dict:
     """Alur lengkap GitHub Actions Runner: Capture RTSP -> Inferensi RT-DETR ONNX -> Simpan ke Supabase."""
     if not model_path.exists():
@@ -267,6 +279,8 @@ def run_cloud_pipeline(
                 rtsp_url=resolved_rtsp,
                 output_path=frame_path,
                 duration_sec=duration_sec,
+                target_width=config.capture_width,
+                target_height=config.capture_height,
             )
 
         engine = RtDetrEngine(model_path, config)
@@ -278,6 +292,19 @@ def run_cloud_pipeline(
 
         storage_path = f"{resolved_date}/{stamp_hhmmss}_foto.jpg"
         image_url = _upload_capture_image(client, frame_path, storage_path)
+
+        segmented_local = Path(tmp_dir) / f"{stamp_hhmmss}_segmented.jpg"
+        render_grabcut_overlay(
+            image_path=frame_path,
+            detections=detections,
+            config=config,
+            output_path=segmented_local,
+            debug_dir=debug_dir,
+        )
+        segmented_storage_path = f"{resolved_date}/{stamp_hhmmss}_segmented.jpg"
+        segmented_image_url = _upload_capture_image(
+            client, segmented_local, segmented_storage_path
+        )
 
     session_upsert = (
         client.table("capture_sessions")
@@ -322,6 +349,7 @@ def run_cloud_pipeline(
         timestamp_epoch_sec=epoch_sec,
         image_path=image_url,
         detections=detections,
+        segmented_image_url=segmented_image_url,
     )
     all_sessions = [*filtered_history, current_session]
 
@@ -356,7 +384,7 @@ def run_cloud_pipeline(
                         "grid_zone": obs.grid_zone,
                         "rate_per_day": track.rate_per_day,
                         "estimated_days_to_ripe": track.estimated_days_to_ripe,
-                        "is_anomaly": False,
+                        "is_anomaly": obs.is_anomaly,
                     }
                 )
 
@@ -382,6 +410,7 @@ def run_cloud_pipeline(
         "sessionTime": resolved_session_time,
         "sessionId": session_id,
         "imageUrl": image_url,
+        "segmentedImageUrl": segmented_image_url,
         "detections": len(detections),
         "inferenceMs": inference_ms,
         "fps": fps,

@@ -78,6 +78,10 @@ class RawDetection:
     maturity_index: float
     confidence: float
     bbox: BoundingBox
+    is_anomaly: bool = False
+    l_star_avg: float | None = None
+    a_star_avg: float | None = None
+    b_star_avg: float | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -86,16 +90,27 @@ class RawDetection:
             "maturityIndex": self.maturity_index,
             "confidence": self.confidence,
             "bbox": self.bbox.to_dict(),
+            "isAnomaly": self.is_anomaly,
+            "lStarAvg": self.l_star_avg,
+            "aStarAvg": self.a_star_avg,
+            "bStarAvg": self.b_star_avg,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> RawDetection:
+        raw_l = data.get("lStarAvg")
+        raw_a = data.get("aStarAvg")
+        raw_b = data.get("bStarAvg")
         return cls(
             class_id=int(data["classId"]),
             class_name=str(data["className"]),
             maturity_index=float(data["maturityIndex"]),
             confidence=float(data["confidence"]),
             bbox=BoundingBox.from_dict(data["bbox"]),
+            is_anomaly=bool(data.get("isAnomaly", False)),
+            l_star_avg=float(raw_l) if raw_l is not None else None,
+            a_star_avg=float(raw_a) if raw_a is not None else None,
+            b_star_avg=float(raw_b) if raw_b is not None else None,
         )
 
 
@@ -106,15 +121,19 @@ class SessionDetections:
     timestamp_epoch_sec: int
     image_path: str
     detections: list[RawDetection] = field(default_factory=list)
+    segmented_image_url: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "date": self.date,
             "sessionTime": self.session_time,
             "timestampEpochSec": self.timestamp_epoch_sec,
             "imagePath": self.image_path,
             "detections": [d.to_dict() for d in self.detections],
         }
+        if self.segmented_image_url:
+            out["segmentedImageUrl"] = self.segmented_image_url
+        return out
 
     @classmethod
     def from_dict(cls, data: dict) -> SessionDetections:
@@ -124,6 +143,7 @@ class SessionDetections:
             timestamp_epoch_sec=int(data["timestampEpochSec"]),
             image_path=str(data["imagePath"]),
             detections=[RawDetection.from_dict(d) for d in data.get("detections", [])],
+            segmented_image_url=data.get("segmentedImageUrl"),
         )
 
 
@@ -138,6 +158,10 @@ class TrackObservation:
     confidence: float
     bbox: BoundingBox
     grid_zone: str
+    is_anomaly: bool = False
+    l_star_avg: float | None = None
+    a_star_avg: float | None = None
+    b_star_avg: float | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -150,6 +174,10 @@ class TrackObservation:
             "confidence": self.confidence,
             "bbox": self.bbox.to_dict(),
             "gridZone": self.grid_zone,
+            "isAnomaly": self.is_anomaly,
+            "lStarAvg": self.l_star_avg,
+            "aStarAvg": self.a_star_avg,
+            "bStarAvg": self.b_star_avg,
         }
 
 
@@ -169,6 +197,7 @@ class ChiliTrack:
     estimated_days_to_ripe: float | None
     grid_zone: str
     observations: list[TrackObservation]
+    is_anomaly: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -185,6 +214,7 @@ class ChiliTrack:
             "ratePerDay": self.rate_per_day,
             "estimatedDaysToRipe": self.estimated_days_to_ripe,
             "gridZone": self.grid_zone,
+            "isAnomaly": self.is_anomaly,
             "observations": [obs.to_dict() for obs in self.observations],
         }
 
@@ -257,18 +287,27 @@ def _to_observation(session: SessionDetections, det: RawDetection) -> TrackObser
         confidence=det.confidence,
         bbox=det.bbox,
         grid_zone=det.bbox.grid_zone(),
+        is_anomaly=det.is_anomaly,
+        l_star_avg=det.l_star_avg,
+        a_star_avg=det.a_star_avg,
+        b_star_avg=det.b_star_avg,
     )
 
 
 def estimate_ols_rate(observations: list[TrackObservation]) -> float | None:
-    """Menghitung slope regresi linear sederhana (OLS) indeks kematangan terhadap waktu (hari)."""
-    if len(observations) < 2:
+    """Menghitung laju perubahan kematangan (indeks/hari) dari observasi buah sehat.
+
+    Untuk 2 pengamatan, identik dengan Persamaan (2.4): (Im(t) - Im(t - Δt)) / Δt.
+    Untuk >= 3 pengamatan, menggunakan kemiringan linear (OLS) agar tahan derau cahaya.
+    """
+    healthy = [obs for obs in observations if not obs.is_anomaly]
+    if len(healthy) < 2:
         return None
 
-    t0 = observations[0].timestamp_epoch_sec
+    t0 = healthy[0].timestamp_epoch_sec
     points = [
         ((obs.timestamp_epoch_sec - t0) / 86400.0, obs.maturity_index)
-        for obs in observations
+        for obs in healthy
     ]
 
     n = float(len(points))
@@ -287,19 +326,27 @@ def estimate_ols_rate(observations: list[TrackObservation]) -> float | None:
     return num / den
 
 
-def _finalize_track(track: _ActiveTrack) -> ChiliTrack:
+def _finalize_track(track: _ActiveTrack, harvest_target_index: float = 40.0) -> ChiliTrack:
     first = track.observations[0]
     last = track.observations[-1]
     elapsed_days = (last.timestamp_epoch_sec - first.timestamp_epoch_sec) / 86400.0
     delta_maturity = last.maturity_index - first.maturity_index
 
-    rate_per_day = estimate_ols_rate(track.observations)
-    if last.maturity_index >= 1.0:
-        estimated_days_to_ripe: float | None = 0.0
-    elif rate_per_day is not None and rate_per_day > 0.001:
-        estimated_days_to_ripe = _round_2((1.0 - last.maturity_index) / rate_per_day)
-    else:
+    # Buah anomali/busuk/menghitam dikecualikan dari kalkulasi estimasi panen (Bab 1.4 & 2.5.2)
+    if last.is_anomaly:
+        rate_per_day = None
         estimated_days_to_ripe = None
+    else:
+        rate_per_day = estimate_ols_rate(track.observations)
+        if last.maturity_index >= harvest_target_index:
+            estimated_days_to_ripe = 0.0
+        elif rate_per_day is not None and rate_per_day > 0.01:
+            # Persamaan (2.5): T_panen = (I_target - Im(t)) / Laju Pematangan (hari)
+            estimated_days_to_ripe = _round_2(
+                (harvest_target_index - last.maturity_index) / rate_per_day
+            )
+        else:
+            estimated_days_to_ripe = None
 
     return ChiliTrack(
         track_id=f"CHILI-{track.id:03d}",
@@ -316,6 +363,7 @@ def _finalize_track(track: _ActiveTrack) -> ChiliTrack:
         estimated_days_to_ripe=estimated_days_to_ripe,
         grid_zone=last.grid_zone,
         observations=track.observations,
+        is_anomaly=last.is_anomaly,
     )
 
 
@@ -325,7 +373,7 @@ def build_spatiotemporal_report(
     config: AnalyzerConfig,
     generated_at_epoch_sec: int,
 ) -> AnalysisReport:
-    """Menghitung asosiasi spasio-temporal lintas sesi serta estimasi laju perubahan kematangan (dM/dt)."""
+    """Menghitung asosiasi spasio-temporal lintas sesi serta estimasi laju kematangan (ΔIm/Δt)."""
     ordered_sessions = sorted(sessions, key=lambda s: (s.timestamp_epoch_sec, s.session_time))
 
     active_tracks: list[_ActiveTrack] = []
@@ -367,12 +415,18 @@ def build_spatiotemporal_report(
             )
             next_track_num += 1
 
-    tracks = [_finalize_track(track) for track in active_tracks]
+    tracks = [
+        _finalize_track(track, harvest_target_index=config.harvest_target_index)
+        for track in active_tracks
+    ]
 
     target_sessions = [s for s in ordered_sessions if s.date == target_date]
     total_detections_on_target_date = 0
+    # Ringkasan fase kematangan standar (Mentah, Setengah Matang, Matang; Anomali muncul jika terdeteksi)
     class_stats: dict[int, list] = {
-        cls.id: [cls.name, 0, 0.0] for cls in config.classes
+        0: ["Mentah", 0, 0.0],
+        1: ["Setengah Matang", 0, 0.0],
+        2: ["Matang", 0, 0.0],
     }
 
     for session in target_sessions:
@@ -393,7 +447,11 @@ def build_spatiotemporal_report(
         for class_id, (stage_class, object_count, conf_sum) in sorted(class_stats.items())
     ]
 
-    valid_rates = [t.rate_per_day for t in tracks if t.rate_per_day is not None]
+    valid_rates = [
+        t.rate_per_day
+        for t in tracks
+        if not t.is_anomaly and t.rate_per_day is not None
+    ]
     average_rate_per_day = (
         _round_3(sum(valid_rates) / len(valid_rates)) if valid_rates else None
     )
@@ -409,4 +467,3 @@ def build_spatiotemporal_report(
         tracks=tracks,
         sessions=ordered_sessions,
     )
-

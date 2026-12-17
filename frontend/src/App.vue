@@ -196,7 +196,7 @@ onBeforeUnmount(() => {
 
         <p class="topbar__title">
           Pengembangan Sistem Visi Komputer Cerdas Berbasis RT-DETR untuk Analisis Spasio-Temporal
-          dan Estimasi Laju Perubahan Kematangan Cabai
+          dan Estimasi Laju Perubahan Kematangan Cabai Rawit
         </p>
 
         <div class="topbar__right">

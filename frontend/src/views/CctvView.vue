@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CctvPlayer from '@/components/CctvPlayer.vue'
 import NavIcon from '@/components/NavIcon.vue'
 import { buildApiUrl, buildWsUrl } from '@/config/api'
@@ -15,8 +15,10 @@ const systemStatus = useSystemStatusStore()
 const captureMode = ref('both')
 const captureDuration = ref(30)
 const durationInitialized = ref(false)
+const CAPTURES_PER_PAGE = 5
 const captureDate = ref(getWitaDateString())
 const captureState = ref(null)
+const currentCapturePage = ref(1)
 const loadingCaptures = ref(false)
 const isCapturing = ref(false)
 const captureFeedback = ref(null)
@@ -29,8 +31,41 @@ const captureModeOptions = [
   { value: 'video', label: 'Video saja (.mp4)' },
 ]
 
-const capturesList = computed(() => captureState.value?.captures ?? [])
+const capturesList = computed(() => {
+  const list = captureState.value?.captures ?? []
+  return [...list].sort((a, b) => String(b.stamp).localeCompare(String(a.stamp)))
+})
+const totalCapturePages = computed(() =>
+  Math.max(1, Math.ceil(capturesList.value.length / CAPTURES_PER_PAGE)),
+)
+const paginatedCaptures = computed(() => {
+  const start = (currentCapturePage.value - 1) * CAPTURES_PER_PAGE
+  return capturesList.value.slice(start, start + CAPTURES_PER_PAGE)
+})
+const captureRangeLabel = computed(() => {
+  const total = capturesList.value.length
+  if (total === 0) return ''
+  const start = (currentCapturePage.value - 1) * CAPTURES_PER_PAGE + 1
+  const end = Math.min(total, start + CAPTURES_PER_PAGE - 1)
+  return `Menampilkan ${start}–${end} dari ${total} hasil`
+})
 const backendBusy = computed(() => Boolean(captureState.value?.busy))
+
+watch(totalCapturePages, (pages) => {
+  if (currentCapturePage.value > pages) {
+    currentCapturePage.value = pages
+  }
+})
+
+function handleCaptureDateChange() {
+  currentCapturePage.value = 1
+  fetchCaptureStatus()
+}
+
+function goToCapturePage(page) {
+  const target = Math.min(totalCapturePages.value, Math.max(1, page))
+  currentCapturePage.value = target
+}
 
 const scheduleLabel = computed(() => {
   const times = captureState.value?.scheduleTimesWita
@@ -107,6 +142,7 @@ async function triggerManualCapture() {
       capture: data.capture || null,
     }
     captureDate.value = data.capture?.date || getWitaDateString()
+    currentCapturePage.value = 1
     await fetchCaptureStatus()
   } catch {
     captureFeedback.value = {
@@ -235,7 +271,7 @@ onBeforeUnmount(() => {
                 v-model="captureDate"
                 type="date"
                 class="field-input tabular"
-                @change="fetchCaptureStatus"
+                @change="handleCaptureDateChange"
               />
               <button
                 type="button"
@@ -255,7 +291,7 @@ onBeforeUnmount(() => {
           </div>
 
           <ul v-else class="captures-list">
-            <li v-for="item in capturesList" :key="item.stamp" class="capture-card">
+            <li v-for="item in paginatedCaptures" :key="item.stamp" class="capture-card">
               <div class="capture-card__top">
                 <span class="capture-card__time mono tabular">{{ item.captureTimeWita }} WITA</span>
                 <span
@@ -310,6 +346,47 @@ onBeforeUnmount(() => {
               </div>
             </li>
           </ul>
+
+          <nav
+            v-if="capturesList.length > 0"
+            class="captures-pagination"
+            aria-label="Navigasi halaman hasil capture"
+          >
+            <span class="captures-pagination__info tabular">
+              {{ captureRangeLabel }}
+            </span>
+            <div v-if="totalCapturePages > 1" class="captures-pagination__controls">
+              <button
+                type="button"
+                class="btn btn--secondary btn--compact"
+                :disabled="currentCapturePage <= 1"
+                @click="goToCapturePage(currentCapturePage - 1)"
+              >
+                Sebelumnya
+              </button>
+              <div class="captures-pagination__pages">
+                <button
+                  v-for="page in totalCapturePages"
+                  :key="page"
+                  type="button"
+                  class="page-btn tabular"
+                  :class="{ 'page-btn--active': page === currentCapturePage }"
+                  :aria-current="page === currentCapturePage ? 'page' : undefined"
+                  @click="goToCapturePage(page)"
+                >
+                  {{ page }}
+                </button>
+              </div>
+              <button
+                type="button"
+                class="btn btn--secondary btn--compact"
+                :disabled="currentCapturePage >= totalCapturePages"
+                @click="goToCapturePage(currentCapturePage + 1)"
+              >
+                Selanjutnya
+              </button>
+            </div>
+          </nav>
         </section>
       </div>
 
@@ -758,6 +835,63 @@ onBeforeUnmount(() => {
   color: var(--color-core);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.captures-pagination {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.captures-pagination__info {
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+
+.captures-pagination__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.captures-pagination__pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.page-btn {
+  min-width: 36px;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.page-btn:hover {
+  background: var(--bg-subtle);
+}
+
+.page-btn--active {
+  background: var(--color-core);
+  border-color: var(--color-core);
+  color: #ffffff;
+}
+
+.page-btn--active:hover {
+  background: var(--color-core);
 }
 
 .diag-panel__title {

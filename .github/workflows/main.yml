@@ -62,7 +62,15 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: python main.py check-supabase --config config.json
 
-      - name: Jalankan capture RTSP + inferensi RT-DETR + kirim ke Supabase
+      - name: Hubungkan ke jaringan lokal CCTV via Tailscale (opsional jika menggunakan Tailscale)
+        if: ${{ (github.event_name == 'schedule' || inputs.mode == 'cloud-run') && secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Jalankan capture RTSP + inferensi RT-DETR + GrabCut + kirim ke Supabase
         if: ${{ github.event_name == 'schedule' || inputs.mode == 'cloud-run' }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}

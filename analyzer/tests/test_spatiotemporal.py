@@ -1,8 +1,17 @@
+import cv2
 import numpy as np
 
 from chili_analyzer.cli import parse_wita_epoch
-from chili_analyzer.config import AnalyzerConfig
-from chili_analyzer.inference import parse_rtdetr_outputs
+from chili_analyzer.color_analysis import (
+    analyze_chili_color,
+    apply_polygon_roi,
+    auto_white_balance,
+    classify_maturity_stage,
+    compute_color_index,
+    render_grabcut_overlay,
+)
+from chili_analyzer.config import AnalyzerConfig, ClassSpec
+from chili_analyzer.inference import RtDetrEngine, parse_rtdetr_outputs
 from chili_analyzer.spatiotemporal import (
     BoundingBox,
     RawDetection,
@@ -12,7 +21,12 @@ from chili_analyzer.spatiotemporal import (
 
 
 def _sample_det(
-    class_id: int, name: str, maturity_index: float, x1: float, y1: float
+    class_id: int,
+    name: str,
+    maturity_index: float,
+    x1: float,
+    y1: float,
+    is_anomaly: bool = False,
 ) -> RawDetection:
     return RawDetection(
         class_id=class_id,
@@ -20,10 +34,11 @@ def _sample_det(
         maturity_index=maturity_index,
         confidence=0.9,
         bbox=BoundingBox(x1=x1, y1=y1, x2=x1 + 0.1, y2=y1 + 0.15),
+        is_anomaly=is_anomaly,
     )
 
 
-def test_tracks_same_chili_and_estimates_ripening_rate():
+def test_tracks_same_chili_and_estimates_ripening_rate_toward_color_index_40():
     cfg = AnalyzerConfig()
     day1_epoch = 1_700_000_000
     sessions = [
@@ -32,14 +47,14 @@ def test_tracks_same_chili_and_estimates_ripening_rate():
             session_time="08:00",
             timestamp_epoch_sec=day1_epoch,
             image_path="2026-11-15/080000_foto.jpg",
-            detections=[_sample_det(0, "Mentah", 0.0, 0.2, 0.3)],
+            detections=[_sample_det(0, "Mentah", -10.0, 0.2, 0.3)],
         ),
         SessionDetections(
             date="2026-11-16",
             session_time="08:00",
             timestamp_epoch_sec=day1_epoch + 86400,
             image_path="2026-11-16/080000_foto.jpg",
-            detections=[_sample_det(1, "Setengah Matang", 0.5, 0.205, 0.302)],
+            detections=[_sample_det(1, "Setengah Matang", 15.0, 0.205, 0.302)],
         ),
     ]
 
@@ -50,9 +65,136 @@ def test_tracks_same_chili_and_estimates_ripening_rate():
     assert track.observation_count == 2
     assert track.initial_stage == "Mentah"
     assert track.current_stage == "Setengah Matang"
-    assert track.rate_per_day == 0.5
+    assert track.rate_per_day == 25.0
+    # Persamaan (2.5): (40.0 - 15.0) / 25.0 = 1.0 hari menuju panen optimal (Itarget = 40)
     assert track.estimated_days_to_ripe == 1.0
     assert report.total_detections_on_target_date == 1
+
+
+def test_color_index_formula_and_stage_thresholds_match_mao_2025():
+    # Persamaan (2.3): Im = (1000 * a*_avg) / (L*_avg * b*_avg)
+    assert compute_color_index(50.0, -20.0, 25.0) == -16.0
+    assert classify_maturity_stage(-16.0, is_anomaly=False) == (0, "Mentah")
+
+    assert compute_color_index(60.0, 18.0, 30.0) == 10.0
+    assert classify_maturity_stage(10.0, is_anomaly=False) == (1, "Setengah Matang")
+
+    assert compute_color_index(40.0, 64.0, 40.0) == 40.0
+    assert classify_maturity_stage(40.0, is_anomaly=False) == (2, "Matang")
+
+    # Guard penyebut nol tidak memicu ZeroDivisionError
+    assert isinstance(compute_color_index(0.0, 10.0, 0.0), float)
+
+
+def test_excludes_anomaly_chili_from_harvest_projection():
+    cfg = AnalyzerConfig()
+    day1_epoch = 1_700_000_000
+    sessions = [
+        SessionDetections(
+            date="2026-11-15",
+            session_time="08:00",
+            timestamp_epoch_sec=day1_epoch,
+            image_path="2026-11-15/080000_foto.jpg",
+            detections=[_sample_det(1, "Setengah Matang", 30.0, 0.2, 0.3)],
+        ),
+        SessionDetections(
+            date="2026-11-16",
+            session_time="08:00",
+            timestamp_epoch_sec=day1_epoch + 86400,
+            image_path="2026-11-16/080000_foto.jpg",
+            detections=[_sample_det(3, "Anomali", 15.0, 0.205, 0.302, is_anomaly=True)],
+        ),
+    ]
+
+    report = build_spatiotemporal_report(sessions, "2026-11-16", cfg, day1_epoch + 86400)
+    track = report.tracks[0]
+    assert track.is_anomaly is True
+    assert track.rate_per_day is None
+    assert track.estimated_days_to_ripe is None
+    assert report.average_rate_per_day is None
+
+
+def test_grabcut_separates_red_chili_from_green_leaf_background():
+    cfg = AnalyzerConfig()
+    # Citra sintetis 200x200: dinding netral pekarangan + area daun hijau di sekitar buah
+    img = np.full((200, 200, 3), (145, 145, 145), dtype=np.uint8)
+    cv2.rectangle(img, (55, 35), (145, 165), (35, 130, 40), -1)
+    # Gambar cabai merah matang pekat di tengah daun (BGR: 45, 20, 160)
+    cv2.ellipse(img, (100, 100), (18, 42), 0, 0, 360, (45, 20, 160), -1)
+
+    bbox = BoundingBox(x1=0.38, y1=0.26, x2=0.62, y2=0.74)
+    balanced = auto_white_balance(img)
+    res = analyze_chili_color(balanced, bbox, cfg)
+
+    assert res.is_anomaly is False
+    assert res.foreground_pixels > 0
+    assert res.maturity_index >= 40.0
+    assert res.stage == "Matang"
+
+
+def test_grabcut_classifies_green_unripe_chili_as_mentah():
+    cfg = AnalyzerConfig()
+    # Citra sintetis dengan dinding netral + cabai hijau mentah di tengah
+    img = np.full((200, 200, 3), (150, 150, 150), dtype=np.uint8)
+    cv2.ellipse(img, (100, 100), (18, 42), 0, 0, 360, (35, 145, 45), -1)
+
+    bbox = BoundingBox(x1=0.38, y1=0.26, x2=0.62, y2=0.74)
+    res = analyze_chili_color(img, bbox, cfg)
+
+    assert res.is_anomaly is False
+    assert res.foreground_pixels > 0
+    assert res.maturity_index < 0.0
+    assert res.stage == "Mentah"
+
+
+def test_grabcut_flags_rotten_dark_chili_as_anomaly():
+    cfg = AnalyzerConfig()
+    # Latar daun hijau terang + cabai menghitam/busuk di tengah
+    img = np.full((200, 200, 3), (60, 160, 70), dtype=np.uint8)
+    cv2.ellipse(img, (100, 100), (18, 42), 0, 0, 360, (12, 12, 12), -1)
+
+    bbox = BoundingBox(x1=0.38, y1=0.26, x2=0.62, y2=0.74)
+    res = analyze_chili_color(img, bbox, cfg)
+
+    assert res.is_anomaly is True
+    assert res.stage == "Anomali"
+
+
+def test_polygon_roi_masks_outside_pixels():
+    img = np.full((100, 100, 3), 200, dtype=np.uint8)
+    roi = [(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)]
+    masked = apply_polygon_roi(img, roi)
+    assert int(masked[5, 5].sum()) == 0
+    assert int(masked[50, 50].sum()) == 600
+
+
+def test_rtdetr_engine_exposes_predict_method():
+    assert hasattr(RtDetrEngine, "predict")
+
+
+def test_render_grabcut_overlay_and_debug_panels(tmp_path):
+    cfg = AnalyzerConfig()
+    img_path = tmp_path / "sample.jpg"
+    img = np.full((300, 400, 3), (35, 135, 45), dtype=np.uint8)
+    cv2.ellipse(img, (140, 150), (20, 48), 0, 0, 360, (25, 35, 225), -1)
+    cv2.ellipse(img, (270, 150), (20, 48), 0, 0, 360, (12, 12, 12), -1)
+    cv2.imwrite(str(img_path), img)
+
+    dets = [
+        _sample_det(0, "cabai", 0.0, 0.27, 0.30),
+        _sample_det(0, "cabai", 0.0, 0.60, 0.30),
+    ]
+    # Sesuaikan bbox ke ukuran elips
+    dets[0].bbox = BoundingBox(x1=0.27, y1=0.30, x2=0.43, y2=0.70)
+    dets[1].bbox = BoundingBox(x1=0.60, y1=0.30, x2=0.76, y2=0.70)
+
+    out_overlay = tmp_path / "overlay_grabcut.jpg"
+    debug_dir = tmp_path / "panels"
+    render_grabcut_overlay(img_path, dets, cfg, out_overlay, debug_dir=debug_dir)
+
+    assert out_overlay.exists()
+    assert (debug_dir / "chili_01_grabcut.jpg").exists()
+    assert (debug_dir / "chili_02_grabcut.jpg").exists()
 
 
 def test_handles_empty_sessions_cleanly():
@@ -70,11 +212,25 @@ def test_parse_wita_epoch_matches_utc_plus_8():
 
 
 def test_parse_rtdetr_outputs_supports_merged_and_split_tensors():
-    cfg = AnalyzerConfig()
+    # Default 1 kelas tunggal ('cabai') sesuai Proposal TA Tabel 3.6
+    single_cfg = AnalyzerConfig()
+    merged_single = np.array([[[0.5, 0.5, 0.2, 0.2, 0.88]]], dtype=np.float32)
+    dets_single = parse_rtdetr_outputs([merged_single], single_cfg)
+    assert len(dets_single) == 1
+    assert dets_single[0].class_id == 0
+    assert dets_single[0].class_name == "cabai"
 
+    # Kompatibilitas multi-kelas bila model menyediakan >1 kelas
+    multi_cfg = AnalyzerConfig(
+        classes=[
+            ClassSpec(id=0, name="Mentah", maturity_index=-10.0),
+            ClassSpec(id=1, name="Setengah Matang", maturity_index=20.0),
+            ClassSpec(id=2, name="Matang", maturity_index=45.0),
+        ]
+    )
     # Format 1: [1, N, 4 + num_classes] (Ultralytics / merged)
     merged = np.array([[[0.5, 0.5, 0.2, 0.2, 0.1, 0.85, 0.05]]], dtype=np.float32)
-    dets_merged = parse_rtdetr_outputs([merged], cfg)
+    dets_merged = parse_rtdetr_outputs([merged], multi_cfg)
     assert len(dets_merged) == 1
     assert dets_merged[0].class_id == 1
     assert dets_merged[0].class_name == "Setengah Matang"
@@ -82,10 +238,9 @@ def test_parse_rtdetr_outputs_supports_merged_and_split_tensors():
     # Format 2: split pred_logits + pred_boxes
     logits = np.array([[[0.05, 0.1, 0.9]]], dtype=np.float32)
     boxes = np.array([[[320.0, 320.0, 64.0, 128.0]]], dtype=np.float32)
-    dets_split = parse_rtdetr_outputs([logits, boxes], cfg)
+    dets_split = parse_rtdetr_outputs([logits, boxes], multi_cfg)
     assert len(dets_split) == 1
     assert dets_split[0].class_id == 2
     assert dets_split[0].class_name == "Matang"
     assert abs(dets_split[0].bbox.x1 - 0.45) < 1e-5
     assert abs(dets_split[0].bbox.y1 - 0.40) < 1e-5
-

@@ -66,7 +66,7 @@ onBeforeUnmount(() => {
       <p class="hero__context">Dashboard Tugas Akhir dan Pemantauan Lapangan</p>
       <h1 id="research-title" class="hero__title">
         Pengembangan Sistem Visi Komputer Cerdas Berbasis RT-DETR untuk Analisis Spasio-Temporal
-        dan Estimasi Laju Perubahan Kematangan Cabai
+        dan Estimasi Laju Perubahan Kematangan Cabai Rawit
       </h1>
       <p class="hero__desc">
         Pusat kendali untuk memantau siaran CCTV tanaman cabai secara langsung, memeriksa kesiapan
