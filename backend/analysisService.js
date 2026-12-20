@@ -97,16 +97,18 @@ function scanCapturedSessions(date) {
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     const name = entry.name;
-    const match = /^(\d{6})_(foto\.jpg|video\.mp4)$/.exec(name);
+    const match = /^(auto_)?(?:(\d{8})_)?(\d{6})_(foto\.jpg|video\.mp4)$/.exec(name);
     if (!match) continue;
 
-    const stamp = match[1];
-    const kind = match[2];
+    const isAuto = Boolean(match[1]);
+    const stamp = match[3];
+    const kind = match[4];
     const sessionTime = `${stamp.slice(0, 2)}:${stamp.slice(2, 4)}`;
     const captureTimeWita = `${stamp.slice(0, 2)}:${stamp.slice(2, 4)}:${stamp.slice(4, 6)}`;
     if (!byStamp.has(stamp)) {
       byStamp.set(stamp, {
         stamp,
+        isAuto,
         sessionTime,
         captureTimeWita,
         photoFile: null,
@@ -114,6 +116,7 @@ function scanCapturedSessions(date) {
       });
     }
     const item = byStamp.get(stamp);
+    if (isAuto) item.isAuto = true;
     if (kind === 'foto.jpg') item.photoFile = `${date}/${name}`;
     if (kind === 'video.mp4') item.videoFile = `${date}/${name}`;
   }

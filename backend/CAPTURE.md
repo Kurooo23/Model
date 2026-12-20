@@ -27,14 +27,16 @@ npm run capture   # ambil foto + video sekarang juga (untuk tes / kalau jadwal t
 
 ```
 backend/captures/
-└── 2026-10-17/
-    ├── 080000_foto.jpg
-    ├── 080000_video.mp4
-    ├── 130000_foto.jpg
-    └── 130000_video.mp4
+└── 2026-12-20/
+    ├── auto_20122026_080000_foto.jpg
+    ├── auto_080000_video.mp4
+    ├── 20122026_123218_foto.jpg
+    └── 123218_video.mp4
 ```
 
-- Nama file = jam capture (WITA), format `HHMMSS` (jam-menit-detik), misalnya `080000` = 08.00.00.
+- Nama file foto manual = `DDMMYYYY_HHMMSS_foto.jpg`, misalnya `20122026_123218_foto.jpg`.
+- Nama file capture otomatis (`scheduled` / `startup`) diawali `auto_`: `auto_DDMMYYYY_HHMMSS_foto.jpg` dan `auto_HHMMSS_video.mp4`.
+- Nama file video manual = `HHMMSS_video.mp4`.
 - Folder `captures/` sudah masuk `.gitignore`, jadi tidak ikut ter-commit.
 
 ## Pengaturan (`backend/.env`)

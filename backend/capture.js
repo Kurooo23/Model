@@ -27,12 +27,17 @@ function resolveTargetDimensions(width = DEFAULT_CAPTURE_WIDTH, height = DEFAULT
 function nowWita(ms = Date.now()) {
   const d = new Date(ms + WITA_OFFSET_MS);
   const pad = (n) => String(n).padStart(2, '0');
-  const date = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  const year = String(d.getUTCFullYear());
+  const month = pad(d.getUTCMonth() + 1);
+  const day = pad(d.getUTCDate());
+  const date = `${year}-${month}-${day}`;
+  const ddmmyyyy = `${day}${month}${year}`;
   const hhmm = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
   const hhmmss = `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
   const timeWithSec = `${hhmm}:${pad(d.getUTCSeconds())}`;
   return {
     date,
+    ddmmyyyy,
     hhmm,
     hhmmss,
     timeWithSec,
@@ -159,7 +164,7 @@ async function doCapture({
   sanitize,
   log,
 }) {
-  const { date, hhmm, hhmmss, timeWithSec } = nowWita();
+  const { date, ddmmyyyy, hhmm, hhmmss, timeWithSec } = nowWita();
   const dir = path.join(outDir, date);
   fs.mkdirSync(dir, { recursive: true });
 
@@ -168,8 +173,12 @@ async function doCapture({
   const dims = resolveTargetDimensions(width, height);
   const scaleFilter = dims ? `scale=${dims.width}:${dims.height}:flags=lanczos` : null;
   const resLabel = dims ? `${dims.width}x${dims.height}` : 'resolusi asli';
-  const foto = path.join(dir, `${hhmmss}_foto.jpg`);
-  const video = path.join(dir, `${hhmmss}_video.mp4`);
+  const isAuto = source === 'scheduled' || source === 'startup';
+  const autoPrefix = isAuto ? 'auto_' : '';
+  const photoFileName = `${autoPrefix}${ddmmyyyy}_${hhmmss}_foto.jpg`;
+  const videoFileName = `${autoPrefix}${hhmmss}_video.mp4`;
+  const foto = path.join(dir, photoFileName);
+  const video = path.join(dir, videoFileName);
   const input = ['-rtsp_transport', 'tcp', '-timeout', '5000000', '-i', rtspUrl];
   const timeoutMs = (needVideo ? durationSec + 60 : 30) * 1000;
   const label =
@@ -218,8 +227,8 @@ async function doCapture({
           source,
           durationSec,
           resolution: dims ? `${dims.width}x${dims.height}` : 'original',
-          photoFile: needPhoto ? `${date}/${hhmmss}_foto.jpg` : null,
-          videoFile: needVideo ? `${date}/${hhmmss}_video.mp4` : null,
+          photoFile: needPhoto ? `${date}/${photoFileName}` : null,
+          videoFile: needVideo ? `${date}/${videoFileName}` : null,
         },
       };
     }
@@ -256,17 +265,27 @@ function startCaptureScheduler({
   const resLabel = dims ? `${dims.width}x${dims.height}` : 'original';
   const baseOpts = { rtspUrl, outDir, durationSec, width, height, mode: 'both', sanitize, log };
   const done = new Set(); // "tanggal jam" yang sudah diambil, supaya tidak dobel
+  let scheduledInFlight = false;
 
-  // Cek tiap 15 detik, bukan satu setTimeout panjang, supaya tetap tepat
+  // Cek tiap 5 detik, bukan satu setTimeout panjang, supaya tetap tepat
   // walaupun laptop sempat sleep atau jam sistem berubah.
-  setInterval(() => {
+  // Jika pada tick tersebut ada capture manual yang sedang berjalan (busy),
+  // jangan tandai jadwal sebagai selesai agar tetap dicoba lagi di menit yang sama.
+  setInterval(async () => {
     const { date, hhmm } = nowWita();
     const key = `${date} ${hhmm}`;
-    if (!scheduleTimes.includes(hhmm) || done.has(key)) return;
+    if (!scheduleTimes.includes(hhmm) || done.has(key) || scheduledInFlight || busy) return;
 
-    done.add(key);
-    triggerCapture({ ...baseOpts, source: 'scheduled' });
-  }, 15000);
+    scheduledInFlight = true;
+    try {
+      const result = await triggerCapture({ ...baseOpts, source: 'scheduled' });
+      if (!result.busy) {
+        done.add(key);
+      }
+    } finally {
+      scheduledInFlight = false;
+    }
+  }, 5000);
 
   log(
     `[capture] Jadwal capture otomatis: ${scheduleTimes.join(', ') || '(kosong)'} WITA (${durationSec} dtk, ${resLabel}) -> ${outDir}`

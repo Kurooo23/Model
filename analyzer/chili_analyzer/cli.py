@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from chili_analyzer.spatiotemporal import (
 )
 
 WITA_TZ = timezone(timedelta(hours=8))
+_PHOTO_FILENAME_RE = re.compile(r"^(?:auto_)?(?:(\d{8})_)?(\d{6})_foto\.jpg$")
 
 
 @dataclass
@@ -87,9 +89,10 @@ def scan_captured_frames(captures_dir: Path, target_date: str) -> list[CapturedF
             if not file_entry.is_file():
                 continue
             file_name = file_entry.name
-            if not file_name.endswith("_foto.jpg") or len(file_name) < 15:
+            match = _PHOTO_FILENAME_RE.match(file_name)
+            if not match:
                 continue
-            hhmmss = file_name[:6]
+            hhmmss = match.group(2)
             epoch_sec = parse_wita_epoch(date_str, hhmmss)
             if epoch_sec is None:
                 continue

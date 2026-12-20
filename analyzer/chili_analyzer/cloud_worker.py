@@ -260,7 +260,14 @@ def run_cloud_pipeline(
     now = now_wita()
     resolved_date = target_date or now.strftime("%Y-%m-%d")
     resolved_session_time = session_time or now.strftime("%H:%M")
+    stamp_ddmmyyyy = (
+        f"{resolved_date[8:10]}{resolved_date[5:7]}{resolved_date[0:4]}"
+        if len(resolved_date) == 10
+        else now.strftime("%d%m%Y")
+    )
     stamp_hhmmss = now.strftime("%H%M%S")
+    auto_prefix = "auto_" if source == "scheduled" else ""
+    photo_stamp = f"{auto_prefix}{stamp_ddmmyyyy}_{stamp_hhmmss}"
     epoch_sec = int(now.timestamp())
 
     with tempfile.TemporaryDirectory(prefix="chili_runner_") as tmp_dir:
@@ -274,7 +281,7 @@ def run_cloud_pipeline(
                 raise RuntimeError(
                     "RTSP_URL belum diatur di GitHub Actions Secrets (atau gunakan --image untuk pengujian lokal)."
                 )
-            frame_path = Path(tmp_dir) / f"{stamp_hhmmss}_foto.jpg"
+            frame_path = Path(tmp_dir) / f"{photo_stamp}_foto.jpg"
             capture_best_frame_rtsp(
                 rtsp_url=resolved_rtsp,
                 output_path=frame_path,
@@ -290,10 +297,10 @@ def run_cloud_pipeline(
         inference_ms = round(elapsed_sec * 1000.0, 2)
         fps = round(1.0 / elapsed_sec, 2)
 
-        storage_path = f"{resolved_date}/{stamp_hhmmss}_foto.jpg"
+        storage_path = f"{resolved_date}/{photo_stamp}_foto.jpg"
         image_url = _upload_capture_image(client, frame_path, storage_path)
 
-        segmented_local = Path(tmp_dir) / f"{stamp_hhmmss}_segmented.jpg"
+        segmented_local = Path(tmp_dir) / f"{photo_stamp}_segmented.jpg"
         render_grabcut_overlay(
             image_path=frame_path,
             detections=detections,
@@ -301,7 +308,7 @@ def run_cloud_pipeline(
             output_path=segmented_local,
             debug_dir=debug_dir,
         )
-        segmented_storage_path = f"{resolved_date}/{stamp_hhmmss}_segmented.jpg"
+        segmented_storage_path = f"{resolved_date}/{photo_stamp}_segmented.jpg"
         segmented_image_url = _upload_capture_image(
             client, segmented_local, segmented_storage_path
         )

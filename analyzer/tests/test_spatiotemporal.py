@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 
-from chili_analyzer.cli import parse_wita_epoch
+from chili_analyzer.cli import parse_wita_epoch, scan_captured_frames
 from chili_analyzer.color_analysis import (
     analyze_chili_color,
     apply_polygon_roi,
@@ -209,6 +209,29 @@ def test_parse_wita_epoch_matches_utc_plus_8():
     assert parse_wita_epoch("1970-01-01", "080000") == 0
     assert parse_wita_epoch("2026-11-16", "080000") is not None
     assert parse_wita_epoch("2026-11-16", "250000") is None
+
+
+def test_scan_captured_frames_supports_legacy_and_dated_photo_names(tmp_path):
+    old_day = tmp_path / "2026-12-17"
+    old_day.mkdir()
+    (old_day / "131808_foto.jpg").write_bytes(b"old")
+
+    new_day = tmp_path / "2026-12-18"
+    new_day.mkdir()
+    (new_day / "auto_18122026_130000_foto.jpg").write_bytes(b"auto")
+    (new_day / "18122026_141154_foto.jpg").write_bytes(b"new")
+    (new_day / "141154_video.mp4").write_bytes(b"vid")
+
+    frames = scan_captured_frames(tmp_path, "2026-12-18")
+    assert [f.relative_path for f in frames] == [
+        "2026-12-17/131808_foto.jpg",
+        "2026-12-18/auto_18122026_130000_foto.jpg",
+        "2026-12-18/18122026_141154_foto.jpg",
+    ]
+    assert [f.session_time for f in frames] == ["13:18", "13:00", "14:11"]
+    assert frames[0].timestamp_epoch_sec == parse_wita_epoch("2026-12-17", "131808")
+    assert frames[1].timestamp_epoch_sec == parse_wita_epoch("2026-12-18", "130000")
+    assert frames[2].timestamp_epoch_sec == parse_wita_epoch("2026-12-18", "141154")
 
 
 def test_parse_rtdetr_outputs_supports_merged_and_split_tensors():
