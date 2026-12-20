@@ -48,7 +48,7 @@ if (!CAM_RTSP_URL && (!CAM_USER || !CAM_PASS || !CAM_IP)) {
 const rtspUrl =
   CAM_RTSP_URL ||
   `rtsp://${encodeURIComponent(CAM_USER)}:${encodeURIComponent(CAM_PASS)}` +
-    `@${CAM_IP}:${CAM_PORT}/Streaming/Channels/${CAM_CHANNEL}`;
+  `@${CAM_IP}:${CAM_PORT}/Streaming/Channels/${CAM_CHANNEL}`;
 
 const SCHEDULE_TIMES_WITA = normalizeScheduleTimes(CAPTURE_TIMES);
 const DEFAULT_CAPTURE_DURATION = Number(CAPTURE_DURATION) || 30;
@@ -65,8 +65,8 @@ const allowedOrigins =
   CORS_ORIGIN === '*'
     ? '*'
     : CORS_ORIGIN.split(',')
-        .map((origin) => origin.trim())
-        .filter(Boolean);
+      .map((origin) => origin.trim())
+      .filter(Boolean);
 app.use(cors({ origin: allowedOrigins }));
 app.use(express.json());
 app.use('/captures', express.static(CAPTURES_DIR));
