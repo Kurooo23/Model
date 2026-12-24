@@ -33,6 +33,8 @@ const {
   CAPTURE_DURATION = '30',
   CAPTURE_WIDTH = '0',
   CAPTURE_HEIGHT = '0',
+  AUTO_CAPTURE_WIDTH = '1920',
+  AUTO_CAPTURE_HEIGHT = '1080',
   STREAM_BITRATE = '6000k',
   CAPTURE_ON_START,
   CAPTURE_ON_START_GAP_MIN = '10',
@@ -54,6 +56,8 @@ const SCHEDULE_TIMES_WITA = normalizeScheduleTimes(CAPTURE_TIMES);
 const DEFAULT_CAPTURE_DURATION = Number(CAPTURE_DURATION) || 30;
 const CAPTURE_TARGET_WIDTH = Number(CAPTURE_WIDTH);
 const CAPTURE_TARGET_HEIGHT = Number(CAPTURE_HEIGHT);
+const AUTO_CAPTURE_TARGET_WIDTH = Number(AUTO_CAPTURE_WIDTH);
+const AUTO_CAPTURE_TARGET_HEIGHT = Number(AUTO_CAPTURE_HEIGHT);
 
 function resolveWitaDate(rawDate) {
   return typeof rawDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : nowWita().date;
@@ -297,8 +301,8 @@ server.listen(PORT, () => {
     log,
     times: SCHEDULE_TIMES_WITA,
     durationSec: DEFAULT_CAPTURE_DURATION,
-    width: CAPTURE_TARGET_WIDTH,
-    height: CAPTURE_TARGET_HEIGHT,
+    width: AUTO_CAPTURE_TARGET_WIDTH,
+    height: AUTO_CAPTURE_TARGET_HEIGHT,
     outDir: CAPTURES_DIR,
     onStart: CAPTURE_ON_START === 'true',
     onStartGapMin: Number(CAPTURE_ON_START_GAP_MIN),

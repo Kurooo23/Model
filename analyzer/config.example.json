@@ -1,7 +1,7 @@
 {
   "modelPath": "models/rtdetr_chili.onnx",
-  "captureWidth": 0,
-  "captureHeight": 0,
+  "captureWidth": 1920,
+  "captureHeight": 1080,
   "inputWidth": 640,
   "inputHeight": 640,
   "confidenceThreshold": 0.45,

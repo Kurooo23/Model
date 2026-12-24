@@ -10,6 +10,8 @@ const WITA_OFFSET_MS = 8 * 60 * 60 * 1000; // WITA = UTC+8, tanpa daylight savin
 const VALID_MODES = new Set(['both', 'photo', 'video']);
 const DEFAULT_CAPTURE_WIDTH = 0;
 const DEFAULT_CAPTURE_HEIGHT = 0;
+const DEFAULT_AUTO_CAPTURE_WIDTH = 1920;
+const DEFAULT_AUTO_CAPTURE_HEIGHT = 1080;
 
 function resolveTargetDimensions(width = DEFAULT_CAPTURE_WIDTH, height = DEFAULT_CAPTURE_HEIGHT) {
   const w = Number(width);
@@ -254,8 +256,8 @@ function startCaptureScheduler({
   log,
   times,
   durationSec,
-  width = DEFAULT_CAPTURE_WIDTH,
-  height = DEFAULT_CAPTURE_HEIGHT,
+  width = DEFAULT_AUTO_CAPTURE_WIDTH,
+  height = DEFAULT_AUTO_CAPTURE_HEIGHT,
   outDir,
   onStart,
   onStartGapMin,
@@ -322,6 +324,8 @@ module.exports = {
   getCaptureStatus,
   nowWita,
   normalizeScheduleTimes,
+  DEFAULT_AUTO_CAPTURE_WIDTH,
+  DEFAULT_AUTO_CAPTURE_HEIGHT,
 };
 
 // ---------- Dijalankan langsung: `npm run capture` / `node capture.js` ----------

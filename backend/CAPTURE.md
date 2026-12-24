@@ -47,6 +47,10 @@ Pengaturan khusus capture bersifat **opsional**. Nilai default-nya sebagai berik
 ```env
 CAPTURE_TIMES=08:00,13:00,17:00   # jadwal (WITA), pisahkan dengan koma
 CAPTURE_DURATION=30               # durasi video (detik)
+CAPTURE_WIDTH=0                   # resolusi capture manual (0 = asli kamera / 2K)
+CAPTURE_HEIGHT=0
+AUTO_CAPTURE_WIDTH=1920           # resolusi capture otomatis terjadwal/startup
+AUTO_CAPTURE_HEIGHT=1080
 CAPTURE_ON_START=true             # false = tidak capture saat backend dinyalakan
 CAPTURE_ON_START_GAP_MIN=10       # jeda minimal (menit) dari capture terakhir
 ```
@@ -57,10 +61,9 @@ Jangan lupa kembalikan ke jadwal semula setelahnya.
 ## Cara kerja singkat
 
 - Satu proses **ffmpeg** = satu koneksi ke kamera, menghasilkan foto dan video sekaligus.
-- Video disalin langsung dari kamera (`-c:v copy`) supaya ringan.
-  Kalau gagal, percobaan berikutnya meng-encode ulang ke H.264. Maksimal 3 kali percobaan.
+- Jika resolusi target diisi (mis. `1920x1080` pada capture otomatis), foto & video di-scale dengan `lanczos` dan video di-encode ke H.264 (`libx264`). Jika `0`, video disalin langsung dari kamera (`-c:v copy`).
 - Jam selalu dihitung dalam **WITA (UTC+8)**, apa pun zona waktu laptopnya.
-- Jadwal dicek setiap 15 detik, jadi tetap tepat walaupun laptop sempat sleep.
+- Jadwal dicek setiap 5 detik, jadi tetap tepat walaupun laptop sempat sleep atau bentrok dengan capture manual.
 - Password kamera disensor (`****`) di log terminal.
 
 ## Hal yang perlu diingat
