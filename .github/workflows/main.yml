@@ -50,8 +50,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p models
-          if [ ! -f models/rtdetr_chili.onnx ]; then
-            echo "Mencoba mengunduh rtdetr_chili.onnx dari GitHub Releases..."
+          if [ ! -f models/best.onnx ]; then
+            echo "Mengunduh best.onnx dari GitHub Releases..."
             gh release download --pattern "*.onnx" --dir models || echo "Belum ada release .onnx ditemukan."
           fi
 

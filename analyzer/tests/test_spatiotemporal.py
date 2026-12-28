@@ -243,6 +243,21 @@ def test_parse_rtdetr_outputs_supports_merged_and_split_tensors():
     assert dets_single[0].class_id == 0
     assert dets_single[0].class_name == "cabai"
 
+    # Format 0: [1, N, 6] = [cx, cy, w, h, conf, class_id] (ekspor ONNX Ultralytics 8.4.260 RT-DETR-l)
+    merged_six = np.array([[[0.7087, 0.4397, 0.0288, 0.0680, 0.9017, 0.0]]], dtype=np.float32)
+    dets_six = parse_rtdetr_outputs([merged_six], single_cfg)
+    assert len(dets_six) == 1
+    assert dets_six[0].class_id == 0
+    assert dets_six[0].class_name == "cabai"
+    assert abs(dets_six[0].confidence - 0.9017) < 1e-4
+
+    # Pastikan class_id tidak pernah salah dianggap sebagai skor kelas saat class_id > conf
+    merged_six_cls = np.array([[[0.5, 0.5, 0.1, 0.1, 0.80, 1.0]]], dtype=np.float32)
+    dets_six_cls = parse_rtdetr_outputs([merged_six_cls], single_cfg)
+    assert len(dets_six_cls) == 1
+    assert abs(dets_six_cls[0].confidence - 0.80) < 1e-4
+    assert dets_six_cls[0].class_id == 1
+
     # Kompatibilitas multi-kelas bila model menyediakan >1 kelas
     multi_cfg = AnalyzerConfig(
         classes=[

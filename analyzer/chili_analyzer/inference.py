@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import time
 
 import numpy as np
 from PIL import Image
@@ -129,7 +130,11 @@ def _decode_split_tensors(
 def parse_rtdetr_outputs(
     outputs: list[np.ndarray], config: AnalyzerConfig
 ) -> list[RawDetection]:
-    """Mendukung dua bentuk keluaran ONNX RT-DETR: [1, N, 4+C] atau (pred_logits, pred_boxes)."""
+    """Mendukung keluaran ONNX RT-DETR:
+    - [1, N, 6] = [cx, cy, w, h, conf, class_id] (ekspor Ultralytics 8.4.x untuk 1 kelas)
+    - [1, N, 4+C] = [cx, cy, w, h, class_scores...]
+    - sepasang (pred_logits, pred_boxes)
+    """
     if len(outputs) >= 2:
         t0 = np.asarray(outputs[0], dtype=np.float32)
         t1 = np.asarray(outputs[1], dtype=np.float32)
@@ -143,16 +148,21 @@ def parse_rtdetr_outputs(
     if merged.ndim != 3 or merged.shape[2] < 5:
         raise ValueError(
             f"Bentuk tensor output RT-DETR tidak dikenali: {merged.shape}. "
-            "Diharapkan [1, N, 4 + kelas] atau sepasang pred_logits/pred_boxes."
+            "Diharapkan [1, N, 4 + kelas], [1, N, 6], atau sepasang pred_logits/pred_boxes."
         )
 
     in_w = float(config.input_width)
     in_h = float(config.input_height)
+    is_ultralytics_xywh_conf_cls = merged.shape[2] == 6 and len(config.classes) == 1
     dets: list[RawDetection] = []
 
     for i in range(merged.shape[1]):
         row = merged[0, i]
-        best_cls, best_score = _best_class_score(row[4:])
+        if is_ultralytics_xywh_conf_cls:
+            best_score = float(row[4])
+            best_cls = int(round(float(row[5])))
+        else:
+            best_cls, best_score = _best_class_score(row[4:])
         if best_score < config.confidence_threshold:
             continue
         bbox = _cxcywh_to_norm_xyxy(
@@ -166,6 +176,7 @@ class RtDetrEngine:
     def __init__(self, model_path: Path, config: AnalyzerConfig) -> None:
         ort = _import_ort()
         self.config = config
+        self.last_pure_inference_ms: float | None = None
         threads = config.effective_threads()
 
         sess_options = ort.SessionOptions()
@@ -202,7 +213,9 @@ class RtDetrEngine:
         results: list[list[RawDetection]] = []
         for img_path, tensor in zip(image_paths, inputs, strict=True):
             try:
+                t0 = time.perf_counter()
                 outputs = self.session.run(None, {self.input_name: tensor})
+                self.last_pure_inference_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             except Exception as exc:
                 raise RuntimeError(f"Gagal menjalankan inferensi RT-DETR: {exc}") from exc
             raw_dets = parse_rtdetr_outputs(outputs, self.config)

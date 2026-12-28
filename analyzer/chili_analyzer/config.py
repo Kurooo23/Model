@@ -40,7 +40,7 @@ def _parse_roi_polygon(raw: object) -> list[tuple[float, float]]:
 
 @dataclass
 class AnalyzerConfig:
-    model_path: str = "models/rtdetr_chili.onnx"
+    model_path: str = "models/best.onnx"
     # Resolusi citra sampel (0 = resolusi asli kamera 4 MP 2560x1440)
     capture_width: int = 0
     capture_height: int = 0
@@ -48,7 +48,7 @@ class AnalyzerConfig:
     input_width: int = 640
     input_height: int = 640
     # Confidence threshold 0.3 - 0.5 & IoU evaluasi 0.50 (Tabel 3.6)
-    confidence_threshold: float = 0.45
+    confidence_threshold: float = 0.50
     eval_iou_threshold: float = 0.50
     iou_match_threshold: float = 0.25
     max_centroid_distance: float = 0.15
@@ -87,12 +87,12 @@ class AnalyzerConfig:
             else _default_classes()
         )
         return cls(
-            model_path=str(data.get("modelPath", "models/rtdetr_chili.onnx")),
+            model_path=str(data.get("modelPath", "models/best.onnx")),
             capture_width=int(data.get("captureWidth", 0)),
             capture_height=int(data.get("captureHeight", 0)),
             input_width=int(data.get("inputWidth", 640)),
             input_height=int(data.get("inputHeight", 640)),
-            confidence_threshold=float(data.get("confidenceThreshold", 0.45)),
+            confidence_threshold=float(data.get("confidenceThreshold", 0.50)),
             eval_iou_threshold=float(data.get("evalIouThreshold", 0.50)),
             iou_match_threshold=float(data.get("iouMatchThreshold", 0.25)),
             max_centroid_distance=float(data.get("maxCentroidDistance", 0.15)),

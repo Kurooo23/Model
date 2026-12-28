@@ -182,7 +182,7 @@ def _load_historical_sessions(
     obs_resp = (
         client.table("chili_observations")
         .select(
-            "session_id, class_id, stage, maturity_index, confidence, bbox_x1, bbox_y1, bbox_x2, bbox_y2, is_anomaly"
+            "session_id, class_id, stage, maturity_index, confidence, bbox_x1, bbox_y1, bbox_x2, bbox_y2, is_anomaly, l_avg, a_avg, b_avg"
         )
         .lte("capture_date", target_date)
         .execute()
@@ -190,11 +190,15 @@ def _load_historical_sessions(
     obs_by_session: dict[str, list[RawDetection]] = {}
     for row in obs_resp.data or []:
         sid = str(row["session_id"])
+        raw_im = row.get("maturity_index")
+        raw_l = row.get("l_avg")
+        raw_a = row.get("a_avg")
+        raw_b = row.get("b_avg")
         obs_by_session.setdefault(sid, []).append(
             RawDetection(
                 class_id=int(row["class_id"]),
                 class_name=str(row["stage"]),
-                maturity_index=float(row["maturity_index"]),
+                maturity_index=float(raw_im) if raw_im is not None else 0.0,
                 confidence=float(row["confidence"]),
                 bbox=BoundingBox(
                     x1=float(row["bbox_x1"]),
@@ -203,6 +207,9 @@ def _load_historical_sessions(
                     y2=float(row["bbox_y2"]),
                 ),
                 is_anomaly=bool(row.get("is_anomaly", False)),
+                l_star_avg=float(raw_l) if raw_l is not None else None,
+                a_star_avg=float(raw_a) if raw_a is not None else None,
+                b_star_avg=float(raw_b) if raw_b is not None else None,
             )
         )
 
@@ -238,6 +245,14 @@ def _upload_capture_image(client, local_image: Path, storage_path: str) -> str:
     return str(public_url)
 
 
+def _try_import_psutil():
+    try:
+        import psutil
+    except ImportError:
+        return None
+    return psutil
+
+
 def run_cloud_pipeline(
     config: AnalyzerConfig,
     model_path: Path,
@@ -253,8 +268,12 @@ def run_cloud_pipeline(
     if not model_path.exists():
         raise RuntimeError(
             f"Model RT-DETR ONNX belum ditemukan di {model_path}. "
-            "Upload model ke GitHub Releases (tag v1.0, file rtdetr_chili.onnx) atau letakkan di analyzer/models/."
+            "Upload model ke GitHub Releases (file best.onnx) atau letakkan di analyzer/models/."
         )
+
+    e2e_started = time.perf_counter()
+    psutil = _try_import_psutil()
+    proc = psutil.Process(os.getpid()) if psutil is not None else None
 
     client = create_supabase_client()
     now = now_wita()
@@ -291,11 +310,22 @@ def run_cloud_pipeline(
             )
 
         engine = RtDetrEngine(model_path, config)
+        if psutil is not None:
+            psutil.cpu_percent(interval=None)
         t0 = time.perf_counter()
         detections = engine.predict(frame_path)
         elapsed_sec = max(time.perf_counter() - t0, 1e-6)
-        inference_ms = round(elapsed_sec * 1000.0, 2)
-        fps = round(1.0 / elapsed_sec, 2)
+
+        # Subbab 3.5.3: catat waktu inferensi murni model (ONNX), FPS, CPU %, dan RAM MB
+        total_predict_ms = round(elapsed_sec * 1000.0, 2)
+        inference_ms = (
+            engine.last_pure_inference_ms
+            if engine.last_pure_inference_ms is not None
+            else total_predict_ms
+        )
+        fps = round(1000.0 / max(inference_ms, 1e-3), 2)
+        cpu_usage_pct = round(float(psutil.cpu_percent(interval=None)), 2) if psutil is not None else None
+        ram_usage_mb = round(float(proc.memory_info().rss) / (1024.0 * 1024.0), 2) if proc is not None else None
 
         storage_path = f"{resolved_date}/{photo_stamp}_foto.jpg"
         image_url = _upload_capture_image(client, frame_path, storage_path)
@@ -325,6 +355,8 @@ def run_cloud_pipeline(
                 "total_detections": len(detections),
                 "inference_ms": inference_ms,
                 "fps": fps,
+                "cpu_usage_pct": cpu_usage_pct,
+                "ram_usage_mb": ram_usage_mb,
                 "source": source,
             },
             on_conflict="capture_date,session_time",
@@ -392,6 +424,9 @@ def run_cloud_pipeline(
                         "rate_per_day": track.rate_per_day,
                         "estimated_days_to_ripe": track.estimated_days_to_ripe,
                         "is_anomaly": obs.is_anomaly,
+                        "l_avg": obs.l_star_avg,
+                        "a_avg": obs.a_star_avg,
+                        "b_avg": obs.b_star_avg,
                     }
                 )
 
@@ -410,6 +445,11 @@ def run_cloud_pipeline(
         on_conflict="target_date",
     ).execute()
 
+    e2e_delay_ms = round((time.perf_counter() - e2e_started) * 1000.0, 2)
+    client.table("capture_sessions").update({"e2e_delay_ms": e2e_delay_ms}).eq(
+        "id", session_id
+    ).execute()
+
     return {
         "ok": True,
         "status": "ok",
@@ -420,7 +460,11 @@ def run_cloud_pipeline(
         "segmentedImageUrl": segmented_image_url,
         "detections": len(detections),
         "inferenceMs": inference_ms,
+        "totalPredictMs": total_predict_ms,
         "fps": fps,
+        "cpuUsagePct": cpu_usage_pct,
+        "ramUsageMb": ram_usage_mb,
+        "e2eDelayMs": e2e_delay_ms,
         "totalTracks": report.total_tracks,
         "totalSessionsProcessed": report.total_sessions_processed,
     }
