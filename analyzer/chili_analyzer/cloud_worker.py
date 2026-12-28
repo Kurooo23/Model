@@ -3,10 +3,14 @@ from __future__ import annotations
 import os
 import tempfile
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from chili_analyzer.color_analysis import render_grabcut_overlay
+from chili_analyzer.color_analysis import (
+    enrich_detections_with_grabcut,
+    render_grabcut_overlay,
+)
 from chili_analyzer.config import AnalyzerConfig
 from chili_analyzer.inference import RtDetrEngine
 from chili_analyzer.spatiotemporal import (
@@ -149,6 +153,14 @@ def check_supabase_connection(url: str | None = None, key: str | None = None) ->
         resp = client.table(table_name).select("*", count="exact").limit(1).execute()
         tables_status[table_name] = int(resp.count or 0)
 
+    manual_boxes_ready = False
+    try:
+        mb_resp = client.table("manual_boxes").select("*", count="exact").limit(1).execute()
+        tables_status["manual_boxes"] = int(mb_resp.count or 0)
+        manual_boxes_ready = True
+    except Exception:
+        manual_boxes_ready = False
+
     buckets = client.storage.list_buckets()
     bucket_names = [
         b.name if hasattr(b, "name") else b.get("name", "")
@@ -159,9 +171,51 @@ def check_supabase_connection(url: str | None = None, key: str | None = None) ->
         "ok": True,
         "supabaseConnected": True,
         "tables": tables_status,
+        "manualBoxesTableReady": manual_boxes_ready,
         "capturesBucketReady": STORAGE_BUCKET in bucket_names,
         "bucketsFound": bucket_names,
     }
+
+
+def _load_manual_boxes_supabase(client, target_date: str) -> list[dict]:
+    """Membaca kotak cabai manual dari tabel manual_boxes Supabase (aman jika tabel belum dibuat)."""
+    try:
+        resp = (
+            client.table("manual_boxes")
+            .select("id, capture_date, session_time, bbox_x1, bbox_y1, bbox_x2, bbox_y2, note")
+            .lte("capture_date", target_date)
+            .order("created_at")
+            .execute()
+        )
+        return resp.data or []
+    except Exception:
+        return []
+
+
+def _manual_rows_to_raw(rows: list[dict]) -> list[RawDetection]:
+    dets: list[RawDetection] = []
+    for row in rows:
+        try:
+            x1 = max(0.0, min(1.0, float(row["bbox_x1"])))
+            y1 = max(0.0, min(1.0, float(row["bbox_y1"])))
+            x2 = max(0.0, min(1.0, float(row["bbox_x2"])))
+            y2 = max(0.0, min(1.0, float(row["bbox_y2"])))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            dets.append(
+                RawDetection(
+                    class_id=0,
+                    class_name="cabai",
+                    maturity_index=0.0,
+                    confidence=1.0,
+                    bbox=BoundingBox(x1=x1, y1=y1, x2=x2, y2=y2),
+                    source="manual",
+                    manual_id=str(row["id"]),
+                )
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return dets
 
 
 def _load_historical_sessions(
@@ -313,8 +367,23 @@ def run_cloud_pipeline(
         if psutil is not None:
             psutil.cpu_percent(interval=None)
         t0 = time.perf_counter()
-        detections = engine.predict(frame_path)
+        auto_detections = engine.predict(frame_path)
         elapsed_sec = max(time.perf_counter() - t0, 1e-6)
+
+        # Gabungkan kotak manual dari tabel manual_boxes untuk sesi yang sama (jika ada)
+        manual_rows = [
+            r
+            for r in _load_manual_boxes_supabase(client, resolved_date)
+            if str(r.get("capture_date")) == resolved_date
+            and str(r.get("session_time")) == resolved_session_time
+        ]
+        manual_raw = _manual_rows_to_raw(manual_rows)
+        manual_enriched = (
+            enrich_detections_with_grabcut(frame_path, manual_raw, config)
+            if manual_raw
+            else []
+        )
+        detections = [*auto_detections, *manual_enriched]
 
         # Subbab 3.5.3: catat waktu inferensi murni model (ONNX), FPS, CPU %, dan RAM MB
         total_predict_ms = round(elapsed_sec * 1000.0, 2)
@@ -459,12 +528,202 @@ def run_cloud_pipeline(
         "imageUrl": image_url,
         "segmentedImageUrl": segmented_image_url,
         "detections": len(detections),
+        "manualDetections": len(manual_enriched),
         "inferenceMs": inference_ms,
         "totalPredictMs": total_predict_ms,
         "fps": fps,
         "cpuUsagePct": cpu_usage_pct,
         "ramUsageMb": ram_usage_mb,
         "e2eDelayMs": e2e_delay_ms,
+        "totalTracks": report.total_tracks,
+        "totalSessionsProcessed": report.total_sessions_processed,
+    }
+
+
+def _download_image(url: str, dst_path: Path) -> Path:
+    req = urllib.request.Request(url, headers={"User-Agent": "chili-analyzer/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        dst_path.write_bytes(resp.read())
+    return dst_path
+
+
+def sync_manual_boxes_supabase(
+    config: AnalyzerConfig,
+    target_date: str | None = None,
+) -> dict:
+    """Menghitung ulang GrabCut + CIE L*a*b* + tracking spasio-temporal untuk kotak manual di Supabase."""
+    client = create_supabase_client()
+    now = now_wita()
+    resolved_date = target_date or now.strftime("%Y-%m-%d")
+    epoch_sec = int(now.timestamp())
+
+    sessions_resp = (
+        client.table("capture_sessions")
+        .select("id, capture_date, session_time, captured_at, image_url, image_path")
+        .lte("capture_date", resolved_date)
+        .order("captured_at")
+        .execute()
+    )
+    session_rows = sessions_resp.data or []
+    if not session_rows:
+        return {
+            "ok": True,
+            "status": "empty",
+            "date": resolved_date,
+            "message": f"Belum ada sesi capture di Supabase hingga {resolved_date}.",
+        }
+
+    existing_report_sessions: dict[tuple[str, str], SessionDetections] = {}
+    try:
+        rep_resp = (
+            client.table("daily_reports")
+            .select("report_json")
+            .eq("target_date", resolved_date)
+            .limit(1)
+            .execute()
+        )
+        if rep_resp.data:
+            raw_rep = rep_resp.data[0].get("report_json") or {}
+            for s in raw_rep.get("sessions", []):
+                parsed_s = SessionDetections.from_dict(s)
+                existing_report_sessions[(parsed_s.date, parsed_s.session_time)] = parsed_s
+    except Exception:
+        pass
+
+    historical_fallback = {
+        (s.date, s.session_time): s
+        for s in _load_historical_sessions(client, resolved_date)
+    }
+
+    manual_rows = _load_manual_boxes_supabase(client, resolved_date)
+    manual_by_key: dict[tuple[str, str], list[dict]] = {}
+    for row in manual_rows:
+        key = (str(row["capture_date"]), str(row["session_time"]))
+        manual_by_key.setdefault(key, []).append(row)
+
+    all_sessions: list[SessionDetections] = []
+    updated_session_ids: dict[tuple[str, str], str] = {}
+    manual_count_total = 0
+
+    with tempfile.TemporaryDirectory(prefix="chili_manual_sync_") as tmp_dir:
+        for row in session_rows:
+            s_date = str(row["capture_date"])
+            s_time = str(row["session_time"])
+            key = (s_date, s_time)
+            updated_session_ids[key] = str(row["id"])
+
+            captured_at_raw = str(row["captured_at"]).replace("Z", "+00:00")
+            try:
+                s_epoch = int(datetime.fromisoformat(captured_at_raw).timestamp())
+            except ValueError:
+                s_epoch = epoch_sec
+
+            prev_sess = existing_report_sessions.get(key) or historical_fallback.get(key)
+            auto_dets = [
+                d for d in (prev_sess.detections if prev_sess else []) if d.source != "manual"
+            ]
+            seg_url = prev_sess.segmented_image_url if prev_sess else None
+
+            m_rows = manual_by_key.get(key, [])
+            manual_enriched: list[RawDetection] = []
+            need_rerender = s_date == resolved_date and (
+                bool(m_rows)
+                or any(d.source == "manual" for d in (prev_sess.detections if prev_sess else []))
+            )
+
+            if need_rerender and row.get("image_url"):
+                local_img = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}.jpg"
+                _download_image(str(row["image_url"]), local_img)
+                if m_rows:
+                    manual_raw = _manual_rows_to_raw(m_rows)
+                    manual_enriched = enrich_detections_with_grabcut(local_img, manual_raw, config)
+                merged_dets = [*auto_dets, *manual_enriched]
+
+                seg_local = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}_segmented.jpg"
+                render_grabcut_overlay(
+                    image_path=local_img,
+                    detections=merged_dets,
+                    config=config,
+                    output_path=seg_local,
+                )
+                seg_storage = f"{s_date}/{s_time.replace(':', '')}_manual_segmented.jpg"
+                seg_url = _upload_capture_image(client, seg_local, seg_storage)
+                client.table("capture_sessions").update(
+                    {"total_detections": len(merged_dets)}
+                ).eq("id", row["id"]).execute()
+            else:
+                merged_dets = prev_sess.detections if prev_sess else auto_dets
+
+            manual_count_total += len(manual_enriched)
+            all_sessions.append(
+                SessionDetections(
+                    date=s_date,
+                    session_time=s_time,
+                    timestamp_epoch_sec=s_epoch,
+                    image_path=str(row["image_url"]),
+                    detections=merged_dets,
+                    segmented_image_url=seg_url,
+                )
+            )
+
+    report = build_spatiotemporal_report(
+        sessions=all_sessions,
+        target_date=resolved_date,
+        config=config,
+        generated_at_epoch_sec=epoch_sec,
+    )
+
+    for key, sid in updated_session_ids.items():
+        if key[0] != resolved_date:
+            continue
+        client.table("chili_observations").delete().eq("session_id", sid).execute()
+        obs_rows = []
+        for track in report.tracks:
+            for obs in track.observations:
+                if obs.date == key[0] and obs.session_time == key[1]:
+                    obs_rows.append(
+                        {
+                            "session_id": sid,
+                            "capture_date": obs.date,
+                            "session_time": obs.session_time,
+                            "track_id": track.track_id,
+                            "class_id": obs.class_id,
+                            "stage": obs.stage,
+                            "maturity_index": obs.maturity_index,
+                            "confidence": obs.confidence,
+                            "bbox_x1": obs.bbox.x1,
+                            "bbox_y1": obs.bbox.y1,
+                            "bbox_x2": obs.bbox.x2,
+                            "bbox_y2": obs.bbox.y2,
+                            "grid_zone": obs.grid_zone,
+                            "rate_per_day": track.rate_per_day,
+                            "estimated_days_to_ripe": track.estimated_days_to_ripe,
+                            "is_anomaly": obs.is_anomaly,
+                            "l_avg": obs.l_star_avg,
+                            "a_avg": obs.a_star_avg,
+                            "b_avg": obs.b_star_avg,
+                        }
+                    )
+        if obs_rows:
+            client.table("chili_observations").insert(obs_rows).execute()
+
+    client.table("daily_reports").upsert(
+        {
+            "target_date": resolved_date,
+            "total_sessions": report.total_sessions_processed,
+            "total_tracks": report.total_tracks,
+            "average_rate_per_day": report.average_rate_per_day,
+            "report_json": report.to_dict(),
+            "updated_at": now.isoformat(),
+        },
+        on_conflict="target_date",
+    ).execute()
+
+    return {
+        "ok": True,
+        "status": "ok",
+        "date": resolved_date,
+        "manualBoxesEvaluated": manual_count_total,
         "totalTracks": report.total_tracks,
         "totalSessionsProcessed": report.total_sessions_processed,
     }

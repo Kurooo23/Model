@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { buildApiUrl } from '@/config/api'
 import {
+  addSupabaseManualBox,
+  deleteSupabaseManualBox,
   fetchSupabaseAnalysis,
   isSupabaseEnabled,
   subscribeSupabaseAnalysis,
@@ -38,65 +40,349 @@ const tabs = [
 
 const report = computed(() => analysisPayload.value?.report ?? null)
 const capturedSessions = computed(() => analysisPayload.value?.capturedSessions ?? [])
+const manualBoxes = computed(() => analysisPayload.value?.manualBoxes ?? [])
 
 // Mode tampilan gambar: 'segmented' (overlay kontur GrabCut) atau 'original' (foto asli)
 const imageViewMode = ref('segmented')
 const hoveredTrack = ref(null)
 
+// Mode menggambar kotak cabai manual
+const isDrawingMode = ref(false)
+const isSavingManualBox = ref(false)
+const manualBoxFeedback = ref(null) // { tone: 'ok' | 'error' | 'info', message: string }
+const visualStageRef = ref(null)
+const dragStart = ref(null)
+const draftRect = ref(null)
+
 const activeVisualSession = computed(() => {
   const sessions = report.value?.sessions ?? []
-  if (!sessions.length) return null
-  const matchingDate = sessions.filter((s) => s.date === selectedDate.value)
-  const pool = matchingDate.length ? matchingDate : sessions
-  return pool[pool.length - 1]
+  if (sessions.length) {
+    const matchingDate = sessions.filter((s) => s.date === selectedDate.value)
+    const pool = matchingDate.length ? matchingDate : sessions
+    if (selectedSession.value !== 'all') {
+      const exact = pool.filter((s) => s.sessionTime === selectedSession.value)
+      if (exact.length) return exact[exact.length - 1]
+    }
+    return pool[pool.length - 1]
+  }
+
+  // Fallback ke foto capture mentah agar pengguna tetap bisa menambah kotak manual
+  // meskipun model RT-DETR (.onnx) belum dijalankan
+  const withPhoto = capturedSessions.value.filter((c) => Boolean(c.photoFile || c.imageUrl))
+  if (!withPhoto.length) return null
+  let chosen = withPhoto[withPhoto.length - 1]
+  if (selectedSession.value !== 'all') {
+    const exact = withPhoto.filter((c) => c.sessionTime === selectedSession.value)
+    if (exact.length) chosen = exact[exact.length - 1]
+  }
+  return {
+    date: selectedDate.value,
+    sessionTime: chosen.sessionTime,
+    imagePath: chosen.imageUrl || chosen.photoFile,
+    segmentedImageUrl: null,
+  }
 })
 
-function resolveImageSrc(rawPath) {
+function resolveImageSrc(rawPath, cacheTag = null) {
   if (!rawPath) return ''
-  if (/^https?:\/\//i.test(rawPath)) return rawPath
-  return buildApiUrl(`/captures/${String(rawPath).replace(/^\/+/, '')}`)
+  const str = String(rawPath)
+  let resolved
+  if (/^https?:\/\//i.test(str)) {
+    resolved = str
+  } else if (str.startsWith('/results/') || str.startsWith('results/')) {
+    resolved = buildApiUrl(str.startsWith('/') ? str : `/${str}`)
+  } else {
+    resolved = buildApiUrl(`/captures/${str.replace(/^\/+/, '')}`)
+  }
+  if (cacheTag) {
+    const sep = resolved.includes('?') ? '&' : '?'
+    return `${resolved}${sep}v=${cacheTag}`
+  }
+  return resolved
 }
 
 const activeVisualUrl = computed(() => {
   const sess = activeVisualSession.value
   if (!sess) return ''
+  const cacheTag = report.value?.generatedAtEpochSec ?? null
   if (imageViewMode.value === 'segmented' && sess.segmentedImageUrl) {
-    return resolveImageSrc(sess.segmentedImageUrl)
+    return resolveImageSrc(sess.segmentedImageUrl, cacheTag)
   }
   return resolveImageSrc(sess.imagePath)
 })
 
 const hasSegmentedOverlay = computed(() => Boolean(activeVisualSession.value?.segmentedImageUrl))
 
+const sessionManualBoxes = computed(() => {
+  const sess = activeVisualSession.value
+  if (!sess) return []
+  return manualBoxes.value.filter((mb) => {
+    if (mb.imagePath && sess.imagePath && !/^https?:\/\//i.test(sess.imagePath)) {
+      return mb.imagePath === sess.imagePath
+    }
+    return mb.date === sess.date && (!mb.sessionTime || mb.sessionTime === sess.sessionTime)
+  })
+})
+
 const overlayBoxes = computed(() => {
   const sess = activeVisualSession.value
   const tracks = report.value?.tracks ?? []
-  if (!sess || !tracks.length) return []
-
   const items = []
-  for (const track of tracks) {
-    const obs = (track.observations || []).find(
-      (o) => o.date === sess.date && o.sessionTime === sess.sessionTime,
-    )
-    if (!obs?.bbox) continue
+  const coveredManualIds = new Set()
+
+  if (sess && tracks.length) {
+    for (const track of tracks) {
+      const obs = (track.observations || []).find(
+        (o) => o.date === sess.date && o.sessionTime === sess.sessionTime,
+      )
+      if (!obs?.bbox) continue
+      const isManual = obs.source === 'manual'
+      if (obs.manualId) coveredManualIds.add(String(obs.manualId))
+      items.push({
+        key: obs.manualId ? `manual-${obs.manualId}` : `${track.trackId}-${obs.sessionTime}`,
+        trackId: track.trackId,
+        stage: obs.stage || track.currentStage,
+        maturityIndex: obs.maturityIndex ?? track.currentMaturityIndex,
+        isAnomaly: Boolean(obs.isAnomaly || track.isAnomaly),
+        ratePerDay: track.ratePerDay,
+        estimatedDaysToRipe: track.estimatedDaysToRipe,
+        bbox: obs.bbox,
+        isManual,
+        manualId: obs.manualId || null,
+        pendingSync: false,
+      })
+    }
+  }
+
+  // Tampilkan kotak manual yang belum dihitung GrabCut (mis. baru disimpan di Supabase sebelum sync-manual)
+  for (const mb of sessionManualBoxes.value) {
+    if (coveredManualIds.has(String(mb.id))) continue
     items.push({
-      trackId: track.trackId,
-      stage: obs.stage || track.currentStage,
-      maturityIndex: obs.maturityIndex ?? track.currentMaturityIndex,
-      isAnomaly: Boolean(obs.isAnomaly || track.isAnomaly),
-      ratePerDay: track.ratePerDay,
-      estimatedDaysToRipe: track.estimatedDaysToRipe,
-      bbox: obs.bbox,
+      key: `pending-${mb.id}`,
+      trackId: 'MANUAL (Menunggu GrabCut)',
+      stage: 'Menunggu Analisis Warna',
+      maturityIndex: null,
+      isAnomaly: false,
+      ratePerDay: null,
+      estimatedDaysToRipe: null,
+      bbox: mb.bbox,
+      isManual: true,
+      manualId: mb.id,
+      pendingSync: true,
     })
   }
+
   return items
 })
 
-function stageStrokeColor(stage, isAnomaly) {
+const activeSessionManualChips = computed(() => {
+  return overlayBoxes.value.filter((item) => item.isManual && item.manualId)
+})
+
+function stageStrokeColor(stage, isAnomaly, pendingSync = false) {
+  if (pendingSync) return '#06b6d4'
   if (isAnomaly || stage === 'Anomali') return '#c026d3'
   if (stage === 'Matang') return '#dc2626'
   if (stage === 'Setengah Matang') return '#d97706'
   return '#16a34a'
+}
+
+function toggleDrawingMode() {
+  isDrawingMode.value = !isDrawingMode.value
+  dragStart.value = null
+  draftRect.value = null
+  if (isDrawingMode.value) {
+    hoveredTrack.value = null
+    manualBoxFeedback.value = {
+      tone: 'info',
+      message:
+        'Mode kotak manual aktif: klik dan seret pada buah cabai di foto untuk menambahkan bounding box baru.',
+    }
+  } else {
+    manualBoxFeedback.value = null
+  }
+}
+
+function getNormalizedPointer(event) {
+  const el = visualStageRef.value
+  if (!el) return null
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return null
+  const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+  const y = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height))
+  return { x, y }
+}
+
+function handleStagePointerDown(event) {
+  if (!isDrawingMode.value || isSavingManualBox.value) return
+  if (event.button !== undefined && event.button !== 0) return
+  const pt = getNormalizedPointer(event)
+  if (!pt) return
+  event.preventDefault()
+  event.currentTarget?.setPointerCapture?.(event.pointerId)
+  dragStart.value = pt
+  draftRect.value = { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y }
+}
+
+function handleStagePointerMove(event) {
+  if (!isDrawingMode.value || !dragStart.value) return
+  const pt = getNormalizedPointer(event)
+  if (!pt) return
+  draftRect.value = {
+    x1: Math.min(dragStart.value.x, pt.x),
+    y1: Math.min(dragStart.value.y, pt.y),
+    x2: Math.max(dragStart.value.x, pt.x),
+    y2: Math.max(dragStart.value.y, pt.y),
+  }
+}
+
+async function handleStagePointerUp(event) {
+  if (!isDrawingMode.value || !dragStart.value) return
+  const pt = getNormalizedPointer(event)
+  const start = dragStart.value
+  dragStart.value = null
+
+  if (!pt) {
+    draftRect.value = null
+    return
+  }
+
+  const bbox = {
+    x1: Number(Math.min(start.x, pt.x).toFixed(6)),
+    y1: Number(Math.min(start.y, pt.y).toFixed(6)),
+    x2: Number(Math.max(start.x, pt.x).toFixed(6)),
+    y2: Number(Math.max(start.y, pt.y).toFixed(6)),
+  }
+  draftRect.value = null
+
+  if (bbox.x2 - bbox.x1 < 0.008 || bbox.y2 - bbox.y1 < 0.008) {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message: 'Kotak terlalu kecil — seret sedikit lebih lebar melingkupi buah cabai.',
+    }
+    return
+  }
+
+  await saveNewManualBox(bbox)
+}
+
+async function saveNewManualBox(bbox) {
+  const sess = activeVisualSession.value
+  if (!sess) return
+  isSavingManualBox.value = true
+  manualBoxFeedback.value = {
+    tone: 'info',
+    message: isSupabaseEnabled
+      ? 'Menyimpan kotak manual ke Supabase...'
+      : 'Menyimpan kotak manual & menghitung GrabCut + CIE L*a*b*...',
+  }
+
+  try {
+    if (isSupabaseEnabled) {
+      await addSupabaseManualBox({
+        date: sess.date,
+        sessionTime: sess.sessionTime,
+        bbox,
+      })
+      await fetchAnalysisData()
+      manualBoxFeedback.value = {
+        tone: 'ok',
+        message:
+          'Kotak manual tersimpan di Supabase. Jalankan workflow `sync-manual` (atau sesi cloud berikutnya) untuk menghitung GrabCut, Iₘ, dan estimasi panen.',
+      }
+      return
+    }
+
+    const response = await fetch(buildApiUrl('/analysis/manual-boxes'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        date: sess.date,
+        sessionTime: sess.sessionTime,
+        imagePath: sess.imagePath,
+        bbox,
+      }),
+    })
+    const payload = await response.json()
+    if (!response.ok || !payload.ok) {
+      manualBoxFeedback.value = {
+        tone: 'error',
+        message: payload.message || 'Gagal menyimpan kotak manual ke backend.',
+      }
+      return
+    }
+    await fetchAnalysisData()
+    manualBoxFeedback.value = {
+      tone: 'ok',
+      message: payload.recomputed
+        ? 'Kotak manual tersimpan dan GrabCut + indeks kematangan (Iₘ) sudah dihitung ulang.'
+        : payload.warning || 'Kotak manual tersimpan.',
+    }
+  } catch (err) {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message:
+        err instanceof Error
+          ? `Gagal menyimpan kotak manual: ${err.message}`
+          : 'Gagal menyimpan kotak manual.',
+    }
+  } finally {
+    isSavingManualBox.value = false
+  }
+}
+
+async function removeManualBox(manualId) {
+  if (!manualId || isSavingManualBox.value) return
+  const sess = activeVisualSession.value
+  isSavingManualBox.value = true
+  manualBoxFeedback.value = {
+    tone: 'info',
+    message: 'Menghapus kotak manual & memperbarui hasil...',
+  }
+
+  try {
+    if (isSupabaseEnabled) {
+      await deleteSupabaseManualBox(manualId)
+      hoveredTrack.value = null
+      await fetchAnalysisData()
+      manualBoxFeedback.value = {
+        tone: 'ok',
+        message:
+          'Kotak manual dihapus dari Supabase. Jalankan `sync-manual` bila ingin menyinkronkan ulang laporan harian.',
+      }
+      return
+    }
+
+    const query = new URLSearchParams({ date: sess?.date || selectedDate.value })
+    const response = await fetch(
+      buildApiUrl(`/analysis/manual-boxes/${encodeURIComponent(manualId)}?${query.toString()}`),
+      { method: 'DELETE' },
+    )
+    const payload = await response.json()
+    if (!response.ok || !payload.ok) {
+      manualBoxFeedback.value = {
+        tone: 'error',
+        message: payload.message || 'Gagal menghapus kotak manual.',
+      }
+      return
+    }
+    hoveredTrack.value = null
+    await fetchAnalysisData()
+    manualBoxFeedback.value = {
+      tone: 'ok',
+      message: 'Kotak manual berhasil dihapus dan analisis diperbarui.',
+    }
+  } catch (err) {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message:
+        err instanceof Error
+          ? `Gagal menghapus kotak manual: ${err.message}`
+          : 'Gagal menghapus kotak manual.',
+    }
+  } finally {
+    isSavingManualBox.value = false
+  }
 }
 
 const sessionOptions = computed(() => {
@@ -518,7 +804,7 @@ onBeforeUnmount(() => {
               estimasi panen.
             </p>
           </div>
-          <div class="visual-toggle" role="group" aria-label="Mode tampilan citra">
+          <div class="visual-toggle" role="group" aria-label="Mode tampilan citra dan anotasi manual">
             <button
               type="button"
               class="toggle-pill"
@@ -536,17 +822,45 @@ onBeforeUnmount(() => {
             >
               Foto Asli
             </button>
+            <button
+              type="button"
+              class="toggle-pill toggle-pill--manual"
+              :class="{ 'toggle-pill--active': isDrawingMode }"
+              :disabled="isSavingManualBox"
+              @click="toggleDrawingMode"
+            >
+              {{ isDrawingMode ? 'Selesai Menggambar' : '+ Tambah Kotak Manual' }}
+            </button>
           </div>
         </div>
 
-        <div class="visual-stage" @mouseleave="hoveredTrack = null">
+        <p
+          v-if="manualBoxFeedback"
+          class="manual-feedback"
+          :class="`manual-feedback--${manualBoxFeedback.tone}`"
+          role="status"
+          aria-live="polite"
+        >
+          {{ manualBoxFeedback.message }}
+        </p>
+
+        <div
+          ref="visualStageRef"
+          class="visual-stage"
+          :class="{ 'visual-stage--drawing': isDrawingMode }"
+          @mouseleave="hoveredTrack = null"
+          @pointerdown="handleStagePointerDown"
+          @pointermove="handleStagePointerMove"
+          @pointerup="handleStagePointerUp"
+        >
           <img
             :src="activeVisualUrl"
             :alt="`Visualisasi deteksi dan segmentasi GrabCut sesi ${activeVisualSession?.date} ${activeVisualSession?.sessionTime}`"
             class="visual-stage__img"
+            draggable="false"
           />
           <svg
-            v-if="overlayBoxes.length"
+            v-if="overlayBoxes.length || draftRect"
             class="visual-stage__svg"
             viewBox="0 0 1000 1000"
             preserveAspectRatio="none"
@@ -554,31 +868,50 @@ onBeforeUnmount(() => {
           >
             <rect
               v-for="item in overlayBoxes"
-              :key="item.trackId"
+              :key="item.key"
               :x="item.bbox.x1 * 1000"
               :y="item.bbox.y1 * 1000"
               :width="Math.max(4, (item.bbox.x2 - item.bbox.x1) * 1000)"
               :height="Math.max(4, (item.bbox.y2 - item.bbox.y1) * 1000)"
-              :stroke="stageStrokeColor(item.stage, item.isAnomaly)"
+              :stroke="stageStrokeColor(item.stage, item.isAnomaly, item.pendingSync)"
+              :stroke-dasharray="item.isManual ? '8 4' : undefined"
               stroke-width="3"
               fill="transparent"
               class="visual-stage__box"
+              :class="{ 'visual-stage__box--disabled': isDrawingMode }"
               tabindex="0"
-              @mouseenter="hoveredTrack = item"
-              @focus="hoveredTrack = item"
+              @mouseenter="!isDrawingMode && (hoveredTrack = item)"
+              @focus="!isDrawingMode && (hoveredTrack = item)"
+            />
+            <rect
+              v-if="draftRect"
+              :x="draftRect.x1 * 1000"
+              :y="draftRect.y1 * 1000"
+              :width="Math.max(2, (draftRect.x2 - draftRect.x1) * 1000)"
+              :height="Math.max(2, (draftRect.y2 - draftRect.y1) * 1000)"
+              stroke="#06b6d4"
+              stroke-dasharray="6 4"
+              stroke-width="3"
+              fill="rgba(6, 182, 212, 0.18)"
             />
           </svg>
 
-          <div v-if="hoveredTrack" class="visual-tooltip" role="status">
-            <p class="visual-tooltip__id mono">{{ hoveredTrack.trackId }}</p>
+          <div v-if="hoveredTrack && !isDrawingMode" class="visual-tooltip" role="status">
+            <p class="visual-tooltip__id mono">
+              {{ hoveredTrack.trackId }}
+              <span v-if="hoveredTrack.isManual" class="visual-tooltip__badge">Manual</span>
+            </p>
             <p class="visual-tooltip__row">
               <span>Fase:</span> <strong>{{ hoveredTrack.stage }}</strong>
             </p>
-            <p class="visual-tooltip__row tabular">
+            <p v-if="!hoveredTrack.pendingSync" class="visual-tooltip__row tabular">
               <span>Indeks Kematangan (Iₘ):</span>
               <strong>{{ Number(hoveredTrack.maturityIndex ?? 0).toFixed(2) }}</strong>
             </p>
-            <p v-if="!hoveredTrack.isAnomaly" class="visual-tooltip__row tabular">
+            <p
+              v-if="!hoveredTrack.isAnomaly && !hoveredTrack.pendingSync"
+              class="visual-tooltip__row tabular"
+            >
               <span>Estimasi Panen (Iₘ ≥ 40):</span>
               <strong>
                 {{
@@ -590,9 +923,45 @@ onBeforeUnmount(() => {
                 }}
               </strong>
             </p>
+            <p v-else-if="hoveredTrack.pendingSync" class="visual-tooltip__row">
+              <span>Status:</span> <strong>Tersimpan (menunggu sync GrabCut)</strong>
+            </p>
             <p v-else class="visual-tooltip__row">
               <span>Status:</span> <strong>Anomali (dikecualikan dari estimasi)</strong>
             </p>
+          </div>
+        </div>
+
+        <div v-if="activeSessionManualChips.length" class="manual-chips">
+          <p class="manual-chips__label">
+            Kotak Manual pada Sesi Ini ({{ activeSessionManualChips.length }}):
+          </p>
+          <div class="manual-chips__list">
+            <div
+              v-for="item in activeSessionManualChips"
+              :key="item.manualId"
+              class="manual-chip"
+              @mouseenter="hoveredTrack = item"
+              @mouseleave="hoveredTrack = null"
+            >
+              <span class="mono">{{ item.trackId }}</span>
+              <span class="manual-chip__meta">
+                {{
+                  item.pendingSync
+                    ? 'Menunggu sync'
+                    : `${item.stage} · Iₘ ${Number(item.maturityIndex ?? 0).toFixed(1)}`
+                }}
+              </span>
+              <button
+                type="button"
+                class="manual-chip__del"
+                :disabled="isSavingManualBox"
+                :aria-label="`Hapus kotak manual ${item.trackId}`"
+                @click="removeManualBox(item.manualId)"
+              >
+                ×
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -865,6 +1234,7 @@ onBeforeUnmount(() => {
 
 .visual-toggle {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -877,6 +1247,7 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
   font-size: 0.875rem;
   font-weight: 600;
+  cursor: pointer;
 }
 
 .toggle-pill--active {
@@ -885,9 +1256,40 @@ onBeforeUnmount(() => {
   color: #ffffff;
 }
 
+.toggle-pill--manual.toggle-pill--active {
+  background: #0891b2;
+  border-color: #0891b2;
+}
+
 .toggle-pill:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.manual-feedback {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 0.875rem;
+  border: 1px solid var(--border-subtle);
+}
+
+.manual-feedback--info {
+  background: rgba(8, 145, 178, 0.08);
+  border-color: rgba(8, 145, 178, 0.35);
+  color: var(--text-primary);
+}
+
+.manual-feedback--ok {
+  background: rgba(22, 163, 74, 0.1);
+  border-color: rgba(22, 163, 74, 0.35);
+  color: var(--text-primary);
+}
+
+.manual-feedback--error {
+  background: rgba(220, 38, 38, 0.1);
+  border-color: rgba(220, 38, 38, 0.35);
+  color: #b91c1c;
 }
 
 .visual-stage {
@@ -899,10 +1301,18 @@ onBeforeUnmount(() => {
   background: #111827;
 }
 
+.visual-stage--drawing {
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+  border-color: #0891b2;
+}
+
 .visual-stage__img {
   display: block;
   width: 100%;
   height: auto;
+  pointer-events: none;
 }
 
 .visual-stage__svg {
@@ -915,6 +1325,10 @@ onBeforeUnmount(() => {
 .visual-stage__box {
   pointer-events: all;
   cursor: pointer;
+}
+
+.visual-stage__box--disabled {
+  pointer-events: none;
 }
 
 .visual-stage__box:hover,
@@ -934,12 +1348,73 @@ onBeforeUnmount(() => {
   font-size: 0.875rem;
   min-width: 220px;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
 }
 
 .visual-tooltip__id {
   margin: 0 0 4px;
   font-weight: 700;
   color: #86efac;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.visual-tooltip__badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(6, 182, 212, 0.24);
+  color: #67e8f9;
+}
+
+.manual-chips {
+  margin-top: 10px;
+}
+
+.manual-chips__label {
+  margin: 0 0 6px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.manual-chips__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.manual-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed #0891b2;
+  background: var(--bg-sidebar);
+  font-size: 0.8125rem;
+}
+
+.manual-chip__meta {
+  color: var(--text-secondary);
+}
+
+.manual-chip__del {
+  border: none;
+  background: transparent;
+  color: #dc2626;
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.manual-chip__del:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .visual-tooltip__row {

@@ -16,6 +16,7 @@ on:
         options:
           - check-supabase
           - cloud-run
+          - sync-manual
 
 permissions:
   contents: read
@@ -82,6 +83,13 @@ jobs:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
+
+      - name: Sinkronisasi & hitung ulang kotak manual (GrabCut + CIE L*a*b*) di Supabase
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'sync-manual' }}
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python main.py sync-manual --config config.json
 
       - name: Jalankan capture RTSP + inferensi RT-DETR + GrabCut + kirim ke Supabase
         if: ${{ github.event_name == 'schedule' || inputs.mode == 'cloud-run' }}

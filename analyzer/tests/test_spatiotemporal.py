@@ -1,6 +1,9 @@
+import json
+
 import cv2
 import numpy as np
 
+from chili_analyzer.cli import main as cli_main
 from chili_analyzer.cli import parse_wita_epoch, scan_captured_frames
 from chili_analyzer.color_analysis import (
     analyze_chili_color,
@@ -282,3 +285,108 @@ def test_parse_rtdetr_outputs_supports_merged_and_split_tensors():
     assert dets_split[0].class_name == "Matang"
     assert abs(dets_split[0].bbox.x1 - 0.45) < 1e-5
     assert abs(dets_split[0].bbox.y1 - 0.40) < 1e-5
+
+
+def test_recompute_local_enriches_manual_box_and_preserves_auto_detections(tmp_path):
+    captures_dir = tmp_path / "captures"
+    day_dir = captures_dir / "2026-12-28"
+    day_dir.mkdir(parents=True)
+    output_dir = tmp_path / "results"
+    output_dir.mkdir()
+
+    # Citra sintetis dengan latar daun hijau + 1 cabai merah matang di tengah
+    img_path = day_dir / "28122026_080000_foto.jpg"
+    img = np.full((240, 320, 3), (35, 135, 45), dtype=np.uint8)
+    cv2.ellipse(img, (160, 120), (18, 44), 0, 0, 360, (30, 25, 215), -1)
+    cv2.imwrite(str(img_path), img)
+
+    # Simulasikan hasil RT-DETR (auto) yang sudah ada sebelumnya di results/2026-12-28.json
+    existing_report = {
+        "targetDate": "2026-12-28",
+        "sessions": [
+            {
+                "date": "2026-12-28",
+                "sessionTime": "08:00",
+                "timestampEpochSec": parse_wita_epoch("2026-12-28", "080000"),
+                "imagePath": "2026-12-28/28122026_080000_foto.jpg",
+                "detections": [
+                    {
+                        "classId": 0,
+                        "className": "Mentah",
+                        "maturityIndex": -12.0,
+                        "confidence": 0.88,
+                        "bbox": {"x1": 0.05, "y1": 0.05, "x2": 0.15, "y2": 0.20},
+                        "isAnomaly": False,
+                        "source": "auto",
+                    }
+                ],
+            }
+        ],
+    }
+    (output_dir / "2026-12-28.json").write_text(json.dumps(existing_report), encoding="utf-8")
+
+    # Tambahkan 1 kotak manual pada buah cabai merah di tengah
+    manual_file = output_dir / "manual_boxes.json"
+    manual_file.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "manual-001",
+                    "date": "2026-12-28",
+                    "sessionTime": "08:00",
+                    "imagePath": "2026-12-28/28122026_080000_foto.jpg",
+                    "bbox": {"x1": 0.40, "y1": 0.25, "x2": 0.60, "y2": 0.75},
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli_main(
+        [
+            "recompute-local",
+            "--captures-dir",
+            str(captures_dir),
+            "--output-dir",
+            str(output_dir),
+            "--date",
+            "2026-12-28",
+            "--manual-boxes",
+            str(manual_file),
+        ]
+    )
+    assert rc == 0
+
+    updated = json.loads((output_dir / "2026-12-28.json").read_text(encoding="utf-8"))
+    assert updated["totalTracks"] == 2
+    obs_list = [t["observations"][0] for t in updated["tracks"]]
+    manual_obs = [o for o in obs_list if o.get("source") == "manual"]
+    auto_obs = [o for o in obs_list if o.get("source") == "auto"]
+    assert len(auto_obs) == 1
+    assert len(manual_obs) == 1
+    assert manual_obs[0]["manualId"] == "manual-001"
+    assert manual_obs[0]["stage"] == "Matang"
+    assert manual_obs[0]["maturityIndex"] >= 40.0
+    assert updated["sessions"][0]["segmentedImageUrl"].startswith("/results/overlays/")
+    overlay_name = updated["sessions"][0]["segmentedImageUrl"].split("/")[-1]
+    assert (output_dir / "overlays" / overlay_name).exists()
+
+    # Hapus kotak manual -> recompute harus menghilangkan track manual dan mempertahankan track auto
+    manual_file.write_text("[]", encoding="utf-8")
+    rc2 = cli_main(
+        [
+            "recompute-local",
+            "--captures-dir",
+            str(captures_dir),
+            "--output-dir",
+            str(output_dir),
+            "--date",
+            "2026-12-28",
+            "--manual-boxes",
+            str(manual_file),
+        ]
+    )
+    assert rc2 == 0
+    after_delete = json.loads((output_dir / "2026-12-28.json").read_text(encoding="utf-8"))
+    assert after_delete["totalTracks"] == 1
+    assert after_delete["tracks"][0]["observations"][0]["source"] == "auto"

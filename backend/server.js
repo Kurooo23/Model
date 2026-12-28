@@ -16,7 +16,16 @@ const {
   nowWita,
   normalizeScheduleTimes,
 } = require('./capture');
-const { getAnalysis, runAnalysis, scanCapturedSessions, CAPTURES_DIR } = require('./analysisService');
+const {
+  getAnalysis,
+  runAnalysis,
+  getManualBoxes,
+  addManualBox,
+  deleteManualBox,
+  scanCapturedSessions,
+  CAPTURES_DIR,
+  RESULTS_DIR,
+} = require('./analysisService');
 
 // ---------- 1. Ambil konfigurasi dari .env ----------
 const {
@@ -74,6 +83,7 @@ const allowedOrigins =
 app.use(cors({ origin: allowedOrigins }));
 app.use(express.json());
 app.use('/captures', express.static(CAPTURES_DIR));
+app.use('/results', express.static(RESULTS_DIR));
 const server = http.createServer(app);
 
 // WebSocket berjalan di path /stream pada port yang sama dengan Express
@@ -157,6 +167,38 @@ app.post('/analysis/run', async (req, res) => {
   const date = resolveWitaDate(req.query.date);
   const result = await runAnalysis(date);
   res.status(result.ok ? 200 : 409).json(result);
+});
+
+app.get('/analysis/manual-boxes', (req, res) => {
+  const date = req.query.date ? resolveWitaDate(req.query.date) : null;
+  res.json({ ok: true, date, manualBoxes: getManualBoxes(date) });
+});
+
+app.post('/analysis/manual-boxes', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const date = resolveWitaDate(body.date);
+  const result = await addManualBox({
+    date,
+    sessionTime: body.sessionTime,
+    imagePath: body.imagePath,
+    bbox: body.bbox,
+    note: body.note,
+  });
+  const statusCode = result.ok ? 200 : result.status === 'invalid_input' ? 400 : 500;
+  res.status(statusCode).json(result);
+});
+
+app.delete('/analysis/manual-boxes/:id', async (req, res) => {
+  const date = req.query.date ? resolveWitaDate(req.query.date) : null;
+  const result = await deleteManualBox({ id: req.params.id, date });
+  const statusCode = result.ok
+    ? 200
+    : result.status === 'not_found'
+      ? 404
+      : result.status === 'invalid_input'
+        ? 400
+        : 500;
+  res.status(statusCode).json(result);
 });
 
 // ---------- 3. Mengelola proses ffmpeg ----------

@@ -82,9 +82,11 @@ class RawDetection:
     l_star_avg: float | None = None
     a_star_avg: float | None = None
     b_star_avg: float | None = None
+    source: str = "auto"
+    manual_id: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "classId": self.class_id,
             "className": self.class_name,
             "maturityIndex": self.maturity_index,
@@ -94,13 +96,18 @@ class RawDetection:
             "lStarAvg": self.l_star_avg,
             "aStarAvg": self.a_star_avg,
             "bStarAvg": self.b_star_avg,
+            "source": self.source,
         }
+        if self.manual_id is not None:
+            out["manualId"] = self.manual_id
+        return out
 
     @classmethod
     def from_dict(cls, data: dict) -> RawDetection:
         raw_l = data.get("lStarAvg")
         raw_a = data.get("aStarAvg")
         raw_b = data.get("bStarAvg")
+        raw_mid = data.get("manualId")
         return cls(
             class_id=int(data["classId"]),
             class_name=str(data["className"]),
@@ -111,6 +118,8 @@ class RawDetection:
             l_star_avg=float(raw_l) if raw_l is not None else None,
             a_star_avg=float(raw_a) if raw_a is not None else None,
             b_star_avg=float(raw_b) if raw_b is not None else None,
+            source=str(data.get("source") or "auto"),
+            manual_id=str(raw_mid) if raw_mid is not None else None,
         )
 
 
@@ -162,9 +171,11 @@ class TrackObservation:
     l_star_avg: float | None = None
     a_star_avg: float | None = None
     b_star_avg: float | None = None
+    source: str = "auto"
+    manual_id: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "date": self.date,
             "sessionTime": self.session_time,
             "timestampEpochSec": self.timestamp_epoch_sec,
@@ -178,7 +189,11 @@ class TrackObservation:
             "lStarAvg": self.l_star_avg,
             "aStarAvg": self.a_star_avg,
             "bStarAvg": self.b_star_avg,
+            "source": self.source,
         }
+        if self.manual_id is not None:
+            out["manualId"] = self.manual_id
+        return out
 
 
 @dataclass
@@ -291,6 +306,8 @@ def _to_observation(session: SessionDetections, det: RawDetection) -> TrackObser
         l_star_avg=det.l_star_avg,
         a_star_avg=det.a_star_avg,
         b_star_avg=det.b_star_avg,
+        source=det.source,
+        manual_id=det.manual_id,
     )
 
 

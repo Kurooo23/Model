@@ -422,10 +422,11 @@ def render_grabcut_overlay(
         # Label singkat di atas kotak buah
         bx1 = max(0, min(img_w - 1, int(round(det.bbox.x1 * img_w))))
         by1 = max(0, min(img_h - 1, int(round(det.bbox.y1 * img_h))))
+        tag = f"#{idx}[M]" if det.source == "manual" else f"#{idx}"
         label = (
-            f"#{idx} Anomali"
+            f"{tag} Anomali"
             if color_res.is_anomaly
-            else f"#{idx} {color_res.stage} (Im={color_res.maturity_index:.1f})"
+            else f"{tag} {color_res.stage} (Im={color_res.maturity_index:.1f})"
         )
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
         ly1 = max(0, by1 - th - 8)
@@ -497,6 +498,8 @@ def enrich_detections_with_grabcut(
                 l_star_avg=color.l_star_avg,
                 a_star_avg=color.a_star_avg,
                 b_star_avg=color.b_star_avg,
+                source=det.source,
+                manual_id=det.manual_id,
             )
         )
 

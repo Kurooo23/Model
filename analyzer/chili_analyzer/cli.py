@@ -9,7 +9,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from chili_analyzer.cloud_worker import check_supabase_connection, run_cloud_pipeline
+from chili_analyzer.cloud_worker import (
+    check_supabase_connection,
+    run_cloud_pipeline,
+    sync_manual_boxes_supabase,
+)
 from chili_analyzer.color_analysis import (
     enrich_detections_with_grabcut,
     render_grabcut_overlay,
@@ -127,12 +131,88 @@ def _cmd_status(config_path: Path | None, config: AnalyzerConfig) -> int:
     return 0
 
 
+def load_local_manual_boxes(manual_boxes_path: Path | None) -> list[dict]:
+    if manual_boxes_path is None or not manual_boxes_path.exists():
+        return []
+    try:
+        parsed = json.loads(manual_boxes_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _match_manual_entries_for_frame(
+    frame: CapturedFrame,
+    manual_entries: list[dict],
+) -> list[RawDetection]:
+    matched: list[RawDetection] = []
+    for entry in manual_entries:
+        if not isinstance(entry, dict):
+            continue
+        entry_img = str(entry.get("imagePath") or "").strip().lstrip("/")
+        if entry_img:
+            if entry_img != frame.relative_path:
+                continue
+        else:
+            if str(entry.get("date") or "") != frame.date:
+                continue
+            if str(entry.get("sessionTime") or "") != frame.session_time:
+                continue
+        bbox_raw = entry.get("bbox")
+        if not isinstance(bbox_raw, dict):
+            continue
+        try:
+            x1 = max(0.0, min(1.0, float(bbox_raw["x1"])))
+            y1 = max(0.0, min(1.0, float(bbox_raw["y1"])))
+            x2 = max(0.0, min(1.0, float(bbox_raw["x2"])))
+            y2 = max(0.0, min(1.0, float(bbox_raw["y2"])))
+            if x2 <= x1 or y2 <= y1:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        matched.append(
+            RawDetection(
+                class_id=0,
+                class_name="cabai",
+                maturity_index=0.0,
+                confidence=1.0,
+                bbox=BoundingBox(x1=x1, y1=y1, x2=x2, y2=y2),
+                source="manual",
+                manual_id=str(entry.get("id") or ""),
+            )
+        )
+    return matched
+
+
+def _render_local_overlay(
+    frame: CapturedFrame,
+    detections: list[RawDetection],
+    config: AnalyzerConfig,
+    output_dir: Path,
+) -> str | None:
+    if not detections:
+        return None
+    overlays_dir = output_dir / "overlays"
+    overlays_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = frame.relative_path.replace("/", "_").rsplit(".", 1)[0]
+    overlay_name = f"{safe_stem}_segmented.jpg"
+    overlay_path = overlays_dir / overlay_name
+    render_grabcut_overlay(
+        image_path=frame.path,
+        detections=detections,
+        config=config,
+        output_path=overlay_path,
+    )
+    return f"/results/overlays/{overlay_name}"
+
+
 def _cmd_analyze(
     config_path: Path | None,
     config: AnalyzerConfig,
     captures_dir: Path,
     output_dir: Path,
     target_date: str,
+    manual_boxes_path: Path | None = None,
 ) -> int:
     threads = config.effective_threads()
     model_path = resolve_model_path(config_path, config.model_path)
@@ -177,16 +257,31 @@ def _cmd_analyze(
         print(str(exc), file=sys.stderr)
         return 1
 
-    sessions = [
-        SessionDetections(
-            date=frame.date,
-            session_time=frame.session_time,
-            timestamp_epoch_sec=frame.timestamp_epoch_sec,
-            image_path=frame.relative_path,
-            detections=detections,
+    manual_entries = load_local_manual_boxes(manual_boxes_path)
+    sessions: list[SessionDetections] = []
+    for frame, auto_dets in zip(frames, predictions, strict=True):
+        manual_raw = _match_manual_entries_for_frame(frame, manual_entries)
+        manual_enriched = (
+            enrich_detections_with_grabcut(frame.path, manual_raw, config)
+            if manual_raw
+            else []
         )
-        for frame, detections in zip(frames, predictions, strict=True)
-    ]
+        merged = [*auto_dets, *manual_enriched]
+        seg_url = (
+            _render_local_overlay(frame, merged, config, output_dir)
+            if frame.date == target_date and merged
+            else None
+        )
+        sessions.append(
+            SessionDetections(
+                date=frame.date,
+                session_time=frame.session_time,
+                timestamp_epoch_sec=frame.timestamp_epoch_sec,
+                image_path=frame.relative_path,
+                detections=merged,
+                segmented_image_url=seg_url,
+            )
+        )
 
     report = build_spatiotemporal_report(
         sessions=sessions,
@@ -212,6 +307,107 @@ def _cmd_analyze(
         "totalTracks": report.total_tracks,
     }
     print(json.dumps(summary))
+    return 0
+
+
+def _cmd_recompute_local(
+    config: AnalyzerConfig,
+    captures_dir: Path,
+    output_dir: Path,
+    target_date: str,
+    manual_boxes_path: Path | None,
+) -> int:
+    """Menghitung ulang GrabCut + CIE L*a*b* + tracking spasio-temporal lokal untuk kotak manual
+    (menggabungkan deteksi RT-DETR yang sudah ada jika tersedia, tanpa mewajibkan model .onnx)."""
+    try:
+        frames = scan_captured_frames(captures_dir, target_date)
+    except OSError as exc:
+        print(f"Gagal membaca direktori {captures_dir}: {exc}", file=sys.stderr)
+        return 1
+
+    if not frames:
+        print(
+            json.dumps(
+                {
+                    "status": "no_captures",
+                    "message": f"Belum ada file *_foto.jpg di {captures_dir} sampai tanggal {target_date}.",
+                }
+            )
+        )
+        return 0
+
+    existing_by_path: dict[str, SessionDetections] = {}
+    out_file = output_dir / f"{target_date}.json"
+    if out_file.exists():
+        try:
+            prev_raw = json.loads(out_file.read_text(encoding="utf-8"))
+            for s in prev_raw.get("sessions", []):
+                parsed_s = SessionDetections.from_dict(s)
+                existing_by_path[parsed_s.image_path] = parsed_s
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            pass
+
+    manual_entries = load_local_manual_boxes(manual_boxes_path)
+    sessions: list[SessionDetections] = []
+    manual_total = 0
+
+    for frame in frames:
+        prev = existing_by_path.get(frame.relative_path)
+        auto_dets = [d for d in (prev.detections if prev else []) if d.source != "manual"]
+        manual_raw = _match_manual_entries_for_frame(frame, manual_entries)
+        manual_enriched = (
+            enrich_detections_with_grabcut(frame.path, manual_raw, config)
+            if manual_raw
+            else []
+        )
+        manual_total += len(manual_enriched)
+        merged = [*auto_dets, *manual_enriched]
+
+        # Hanya masukkan frame yang memang sudah punya deteksi (auto/manual) atau berasal dari target_date
+        if not merged and frame.date != target_date and prev is None:
+            continue
+
+        seg_url = (
+            _render_local_overlay(frame, merged, config, output_dir)
+            if frame.date == target_date and merged
+            else (prev.segmented_image_url if prev else None)
+        )
+        sessions.append(
+            SessionDetections(
+                date=frame.date,
+                session_time=frame.session_time,
+                timestamp_epoch_sec=frame.timestamp_epoch_sec,
+                image_path=frame.relative_path,
+                detections=merged,
+                segmented_image_url=seg_url,
+            )
+        )
+
+    report = build_spatiotemporal_report(
+        sessions=sessions,
+        target_date=target_date,
+        config=config,
+        generated_at_epoch_sec=int(time.time()),
+    )
+
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+    except OSError as exc:
+        print(f"Gagal menulis file hasil ke {output_dir}: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "outputFile": str(out_file),
+                "manualDetections": manual_total,
+                "sessionsProcessed": report.total_sessions_processed,
+                "totalTracks": report.total_tracks,
+            }
+        )
+    )
     return 0
 
 
@@ -278,6 +474,24 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_p.add_argument("--captures-dir", type=Path, required=True)
     analyze_p.add_argument("--output-dir", type=Path, required=True)
     analyze_p.add_argument("--date", type=str, required=True)
+    analyze_p.add_argument("--manual-boxes", type=Path, default=None)
+
+    recompute_p = sub.add_parser(
+        "recompute-local",
+        parents=[config_parent],
+        help="Hitung ulang GrabCut + CIE L*a*b* + tracking spasio-temporal lokal dengan kotak manual",
+    )
+    recompute_p.add_argument("--captures-dir", type=Path, required=True)
+    recompute_p.add_argument("--output-dir", type=Path, required=True)
+    recompute_p.add_argument("--date", type=str, required=True)
+    recompute_p.add_argument("--manual-boxes", type=Path, default=None)
+
+    sync_manual_p = sub.add_parser(
+        "sync-manual",
+        parents=[config_parent],
+        help="Sinkronkan & hitung ulang GrabCut untuk kotak manual dari tabel manual_boxes Supabase",
+    )
+    sync_manual_p.add_argument("--date", type=str, default=None, help="Tanggal WITA YYYY-MM-DD")
 
     track_p = sub.add_parser(
         "track-json",
@@ -411,6 +625,16 @@ def _cmd_debug_grabcut(config: AnalyzerConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_sync_manual(config: AnalyzerConfig, target_date: str | None) -> int:
+    try:
+        result = sync_manual_boxes_supabase(config=config, target_date=target_date)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -424,13 +648,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         return _cmd_status(args.config, config)
     if args.command == "analyze":
-        return _cmd_analyze(args.config, config, args.captures_dir, args.output_dir, args.date)
+        return _cmd_analyze(
+            args.config,
+            config,
+            args.captures_dir,
+            args.output_dir,
+            args.date,
+            args.manual_boxes,
+        )
+    if args.command == "recompute-local":
+        return _cmd_recompute_local(
+            config,
+            args.captures_dir,
+            args.output_dir,
+            args.date,
+            args.manual_boxes,
+        )
     if args.command == "track-json":
         return _cmd_track_json(config, args.input, args.output, args.date)
     if args.command == "check-supabase":
         return _cmd_check_supabase()
     if args.command == "cloud-run":
         return _cmd_cloud_run(args.config, config, args)
+    if args.command == "sync-manual":
+        return _cmd_sync_manual(config, args.date)
     if args.command == "debug-grabcut":
         return _cmd_debug_grabcut(config, args)
     return 1

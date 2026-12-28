@@ -4,3 +4,4 @@ __pycache__/
 .pytest_cache/
 models/*.onnx
 config.json
+supabase_manual_boxes.sql

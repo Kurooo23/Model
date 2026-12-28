@@ -1,6 +1,7 @@
 // analysisService.js
 // Menghubungkan server Node.js dengan worker Python (chili_analyzer) serta folder captures/ dan results/.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
@@ -9,6 +10,7 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const ANALYZER_DIR = path.join(ROOT_DIR, 'analyzer');
 const CAPTURES_DIR = path.join(__dirname, 'captures');
 const RESULTS_DIR = path.join(__dirname, 'results');
+const MANUAL_BOXES_FILE = path.join(RESULTS_DIR, 'manual_boxes.json');
 
 let cachedVerifiedPython = null;
 
@@ -191,6 +193,8 @@ function getAnalysis({ date, session = 'all' }) {
     message = `Ditemukan ${capturedSessions.length} sesi capture pada ${date}, siap dijalankan oleh worker Python.`;
   }
 
+  const manualBoxes = getManualBoxes(date);
+
   return {
     status,
     date,
@@ -201,8 +205,162 @@ function getAnalysis({ date, session = 'all' }) {
     modelExists,
     modelPath,
     capturedSessions,
+    manualBoxes,
     report,
     message,
+  };
+}
+
+function readAllManualBoxes() {
+  if (!fs.existsSync(MANUAL_BOXES_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(MANUAL_BOXES_FILE, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeAllManualBoxes(items) {
+  fs.mkdirSync(RESULTS_DIR, { recursive: true });
+  fs.writeFileSync(MANUAL_BOXES_FILE, JSON.stringify(items, null, 2), 'utf8');
+}
+
+function getManualBoxes(date) {
+  const all = readAllManualBoxes();
+  if (!date) return all;
+  return all.filter((item) => item.date === date);
+}
+
+function normalizeManualBbox(rawBbox) {
+  if (!rawBbox || typeof rawBbox !== 'object') return null;
+  const x1 = Number(rawBbox.x1);
+  const y1 = Number(rawBbox.y1);
+  const x2 = Number(rawBbox.x2);
+  const y2 = Number(rawBbox.y2);
+  if (![x1, y1, x2, y2].every(Number.isFinite)) return null;
+  const clampedX1 = Math.max(0, Math.min(1, Math.min(x1, x2)));
+  const clampedY1 = Math.max(0, Math.min(1, Math.min(y1, y2)));
+  const clampedX2 = Math.max(0, Math.min(1, Math.max(x1, x2)));
+  const clampedY2 = Math.max(0, Math.min(1, Math.max(y1, y2)));
+  if (clampedX2 - clampedX1 < 0.005 || clampedY2 - clampedY1 < 0.005) return null;
+  return {
+    x1: Number(clampedX1.toFixed(6)),
+    y1: Number(clampedY1.toFixed(6)),
+    x2: Number(clampedX2.toFixed(6)),
+    y2: Number(clampedY2.toFixed(6)),
+  };
+}
+
+function recomputeLocalAnalysis(date) {
+  return new Promise((resolve) => {
+    const worker = findPythonWorker();
+    if (!worker.ready) {
+      return resolve({
+        ok: true,
+        recomputed: false,
+        warning: workerNotReadyMessage(worker.reason),
+        ...getAnalysis({ date, session: 'all' }),
+      });
+    }
+
+    const configPath = getConfigPath();
+    const args = [worker.scriptPath, 'recompute-local'];
+    if (configPath) args.push('--config', configPath);
+    args.push(
+      '--captures-dir',
+      CAPTURES_DIR,
+      '--output-dir',
+      RESULTS_DIR,
+      '--date',
+      date,
+      '--manual-boxes',
+      MANUAL_BOXES_FILE
+    );
+
+    const proc = spawn(worker.pythonExe, args, { cwd: ANALYZER_DIR });
+    let stdout = '';
+    let stderr = '';
+    proc.stdout.on('data', (chunk) => (stdout += chunk));
+    proc.stderr.on('data', (chunk) => (stderr += chunk));
+
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        return resolve({
+          ok: false,
+          status: 'error',
+          message: stderr.trim() || stdout.trim() || `Worker Python berhenti dengan kode ${code}`,
+        });
+      }
+      return resolve({
+        ok: true,
+        recomputed: true,
+        ...getAnalysis({ date, session: 'all' }),
+      });
+    });
+
+    proc.on('error', (err) => {
+      resolve({
+        ok: false,
+        status: 'error',
+        message: `Gagal menjalankan worker Python: ${err.message}`,
+      });
+    });
+  });
+}
+
+async function addManualBox({ date, sessionTime, imagePath, bbox, note = '' }) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return { ok: false, status: 'invalid_input', message: 'Tanggal (YYYY-MM-DD) tidak valid.' };
+  }
+  const normalizedBbox = normalizeManualBbox(bbox);
+  if (!normalizedBbox) {
+    return {
+      ok: false,
+      status: 'invalid_input',
+      message: 'Koordinat kotak manual terlalu kecil atau tidak valid.',
+    };
+  }
+
+  const entry = {
+    id: crypto.randomUUID(),
+    date,
+    sessionTime: typeof sessionTime === 'string' && sessionTime.trim() ? sessionTime.trim() : '',
+    imagePath: typeof imagePath === 'string' ? imagePath.trim().replace(/^\/+/, '') : '',
+    bbox: normalizedBbox,
+    note: typeof note === 'string' ? note.trim() : '',
+    createdAt: new Date().toISOString(),
+  };
+
+  const all = readAllManualBoxes();
+  all.push(entry);
+  writeAllManualBoxes(all);
+
+  const recomputed = await recomputeLocalAnalysis(date);
+  return {
+    ...recomputed,
+    manualBox: entry,
+  };
+}
+
+async function deleteManualBox({ id, date }) {
+  if (typeof id !== 'string' || !id.trim()) {
+    return { ok: false, status: 'invalid_input', message: 'ID kotak manual wajib diisi.' };
+  }
+  const all = readAllManualBoxes();
+  const target = all.find((item) => item.id === id);
+  if (!target) {
+    return { ok: false, status: 'not_found', message: 'Kotak manual tidak ditemukan.' };
+  }
+  const remaining = all.filter((item) => item.id !== id);
+  writeAllManualBoxes(remaining);
+
+  const resolvedDate =
+    typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : target.date;
+  const recomputed = await recomputeLocalAnalysis(resolvedDate);
+  return {
+    ...recomputed,
+    deletedId: id,
   };
 }
 
@@ -229,7 +387,16 @@ function runAnalysis(date) {
 
     const args = [worker.scriptPath, 'analyze'];
     if (configPath) args.push('--config', configPath);
-    args.push('--captures-dir', CAPTURES_DIR, '--output-dir', RESULTS_DIR, '--date', date);
+    args.push(
+      '--captures-dir',
+      CAPTURES_DIR,
+      '--output-dir',
+      RESULTS_DIR,
+      '--date',
+      date,
+      '--manual-boxes',
+      MANUAL_BOXES_FILE
+    );
 
     const proc = spawn(worker.pythonExe, args, { cwd: ANALYZER_DIR });
     let stdout = '';
@@ -266,5 +433,15 @@ function runAnalysis(date) {
   });
 }
 
-module.exports = { getAnalysis, runAnalysis, scanCapturedSessions, CAPTURES_DIR };
+module.exports = {
+  getAnalysis,
+  runAnalysis,
+  recomputeLocalAnalysis,
+  getManualBoxes,
+  addManualBox,
+  deleteManualBox,
+  scanCapturedSessions,
+  CAPTURES_DIR,
+  RESULTS_DIR,
+};
 

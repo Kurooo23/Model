@@ -56,7 +56,7 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
     throw new Error('Supabase belum dikonfigurasi')
   }
 
-  const [sessionsRes, reportRes] = await Promise.all([
+  const [sessionsRes, reportRes, manualRes] = await Promise.all([
     supabase
       .from('capture_sessions')
       .select('id, capture_date, session_time, captured_at, image_url, total_detections, inference_ms, fps, source')
@@ -67,6 +67,11 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
       .select('target_date, total_sessions, total_tracks, average_rate_per_day, report_json, updated_at')
       .eq('target_date', date)
       .maybeSingle(),
+    supabase
+      .from('manual_boxes')
+      .select('id, capture_date, session_time, bbox_x1, bbox_y1, bbox_x2, bbox_y2, note, created_at')
+      .eq('capture_date', date)
+      .order('created_at', { ascending: true }),
   ])
 
   if (sessionsRes.error) {
@@ -75,6 +80,24 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
   if (reportRes.error) {
     throw new Error(reportRes.error.message)
   }
+
+  // Aman jika tabel manual_boxes belum dibuat di Supabase
+  const manualBoxesTableReady = !manualRes.error
+  const manualBoxes = manualBoxesTableReady
+    ? (manualRes.data || []).map((row) => ({
+        id: row.id,
+        date: row.capture_date,
+        sessionTime: row.session_time,
+        bbox: {
+          x1: Number(row.bbox_x1),
+          y1: Number(row.bbox_y1),
+          x2: Number(row.bbox_x2),
+          y2: Number(row.bbox_y2),
+        },
+        note: row.note || '',
+        createdAt: row.created_at,
+      }))
+    : []
 
   const capturedSessions = (sessionsRes.data || []).map((row) => ({
     id: row.id,
@@ -99,7 +122,9 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
       analyzerRuntime: 'github-actions-supabase',
       analyzerReady: true,
       modelExists: true,
+      manualBoxesTableReady,
       capturedSessions,
+      manualBoxes,
       report,
       message: `Menampilkan hasil analisis RT-DETR dari Supabase untuk tanggal ${date}.`,
     }
@@ -112,10 +137,62 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
     analyzerRuntime: 'github-actions-supabase',
     analyzerReady: true,
     modelExists: true,
+    manualBoxesTableReady,
     capturedSessions,
+    manualBoxes,
     report: null,
     message: `Belum ada data analisis RT-DETR di Supabase untuk tanggal ${date}. Data akan otomatis masuk saat GitHub Actions Runner selesai berjalan.`,
   }
+}
+
+export async function addSupabaseManualBox({ date, sessionTime, bbox, note = '' }) {
+  if (!supabase) {
+    throw new Error('Supabase belum dikonfigurasi')
+  }
+
+  const { data, error } = await supabase
+    .from('manual_boxes')
+    .insert({
+      capture_date: date,
+      session_time: sessionTime,
+      bbox_x1: bbox.x1,
+      bbox_y1: bbox.y1,
+      bbox_x2: bbox.x2,
+      bbox_y2: bbox.y2,
+      note: note || null,
+    })
+    .select('id, capture_date, session_time, bbox_x1, bbox_y1, bbox_x2, bbox_y2, note, created_at')
+    .single()
+
+  if (error) {
+    throw new Error(error.message)
+  }
+
+  return {
+    id: data.id,
+    date: data.capture_date,
+    sessionTime: data.session_time,
+    bbox: {
+      x1: Number(data.bbox_x1),
+      y1: Number(data.bbox_y1),
+      x2: Number(data.bbox_x2),
+      y2: Number(data.bbox_y2),
+    },
+    note: data.note || '',
+    createdAt: data.created_at,
+  }
+}
+
+export async function deleteSupabaseManualBox(id) {
+  if (!supabase) {
+    throw new Error('Supabase belum dikonfigurasi')
+  }
+
+  const { error } = await supabase.from('manual_boxes').delete().eq('id', id)
+  if (error) {
+    throw new Error(error.message)
+  }
+  return { ok: true, deletedId: id }
 }
 
 export function subscribeSupabaseAnalysis(onChange) {
@@ -131,6 +208,11 @@ export function subscribeSupabaseAnalysis(onChange) {
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'capture_sessions' },
+      () => onChange(),
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'manual_boxes' },
       () => onChange(),
     )
     .subscribe()
