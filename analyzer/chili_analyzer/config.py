@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 
@@ -180,6 +180,10 @@ class AnalyzerConfig:
             if zone.x_min <= cx < zone.x_max or (is_last and zone.x_min <= cx <= zone.x_max):
                 return zone
         return None
+
+    def with_pot_zones(self, zones: list[PotZone]) -> AnalyzerConfig:
+        """Mengembalikan salinan config dengan pot_zones khusus untuk satu sesi."""
+        return replace(self, pot_zones=list(zones))
 
     def effective_threads(self) -> int:
         if self.threads > 0:

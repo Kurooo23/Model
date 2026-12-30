@@ -68,7 +68,7 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
     throw new Error('Supabase belum dikonfigurasi')
   }
 
-  const [sessionsRes, reportRes, manualRes, potZonesRes] = await Promise.all([
+  const [sessionsRes, reportRes, manualRes, potZonesRes, sessionPotZonesRes] = await Promise.all([
     supabase
       .from('capture_sessions')
       .select('id, capture_date, session_time, captured_at, image_url, total_detections, inference_ms, fps, source')
@@ -87,6 +87,11 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
     supabase
       .from('pot_zones')
       .select('id, variety, x_min, x_max, ripe_ref_index, unripe_threshold_index')
+      .order('x_min', { ascending: true }),
+    supabase
+      .from('session_pot_zones')
+      .select('capture_date, session_time, pot_id, variety, x_min, x_max, ripe_ref_index, unripe_threshold_index')
+      .eq('capture_date', date)
       .order('x_min', { ascending: true }),
   ])
 
@@ -136,6 +141,33 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
         })
       : DEFAULT_POT_ZONES.map((z) => ({ ...z }))
 
+  const sessionPotZonesTableReady = !sessionPotZonesRes.error
+  const sessionPotZones = {}
+  if (sessionPotZonesTableReady && Array.isArray(sessionPotZonesRes.data)) {
+    for (const row of sessionPotZonesRes.data) {
+      const sTime = String(row.session_time || '').trim()
+      if (!sTime) continue
+      const v = String(row.variety || 'pelita').toLowerCase()
+      const preset = VARIETY_PRESETS[v] || VARIETY_PRESETS.pelita
+      if (!sessionPotZones[sTime]) sessionPotZones[sTime] = []
+      sessionPotZones[sTime].push({
+        id: row.pot_id,
+        variety: v,
+        xMin: Number(row.x_min),
+        xMax: Number(row.x_max),
+        ripeRefIndex:
+          row.ripe_ref_index != null ? Number(row.ripe_ref_index) : preset.ripeRefIndex,
+        unripeThresholdIndex:
+          row.unripe_threshold_index != null
+            ? Number(row.unripe_threshold_index)
+            : preset.unripeThresholdIndex,
+      })
+    }
+    for (const list of Object.values(sessionPotZones)) {
+      list.sort((a, b) => a.xMin - b.xMin)
+    }
+  }
+
   const capturedSessions = (sessionsRes.data || []).map((row) => ({
     id: row.id,
     sessionTime: row.session_time,
@@ -161,9 +193,11 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
       modelExists: true,
       manualBoxesTableReady,
       potZonesTableReady,
+      sessionPotZonesTableReady,
       capturedSessions,
       manualBoxes,
       potZones,
+      sessionPotZones,
       report,
       message: `Menampilkan hasil analisis RT-DETR dari Supabase untuk tanggal ${date}.`,
     }
@@ -178,9 +212,11 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
     modelExists: true,
     manualBoxesTableReady,
     potZonesTableReady,
+    sessionPotZonesTableReady,
     capturedSessions,
     manualBoxes,
     potZones,
+    sessionPotZones,
     report: null,
     message: `Belum ada data analisis RT-DETR di Supabase untuk tanggal ${date}. Data akan otomatis masuk saat GitHub Actions Runner selesai berjalan.`,
   }
@@ -210,6 +246,52 @@ export async function saveSupabasePotZones(potZones) {
     throw new Error(error.message)
   }
   return { ok: true, potZones }
+}
+
+export async function saveSupabaseSessionPotZones({ date, sessionTime, potZones }) {
+  if (!supabase) {
+    throw new Error('Supabase belum dikonfigurasi')
+  }
+
+  const rows = potZones.map((z) => {
+    const v = String(z.variety || 'pelita').toLowerCase()
+    const preset = VARIETY_PRESETS[v] || VARIETY_PRESETS.pelita
+    return {
+      capture_date: date,
+      session_time: sessionTime,
+      pot_id: z.id,
+      variety: v,
+      x_min: Number(z.xMin),
+      x_max: Number(z.xMax),
+      ripe_ref_index: preset.ripeRefIndex,
+      unripe_threshold_index: preset.unripeThresholdIndex,
+      updated_at: new Date().toISOString(),
+    }
+  })
+
+  const { error } = await supabase
+    .from('session_pot_zones')
+    .upsert(rows, { onConflict: 'capture_date,session_time,pot_id' })
+  if (error) {
+    throw new Error(error.message)
+  }
+  return { ok: true, date, sessionTime, potZones }
+}
+
+export async function deleteSupabaseSessionPotZones({ date, sessionTime }) {
+  if (!supabase) {
+    throw new Error('Supabase belum dikonfigurasi')
+  }
+
+  const { error } = await supabase
+    .from('session_pot_zones')
+    .delete()
+    .eq('capture_date', date)
+    .eq('session_time', sessionTime)
+  if (error) {
+    throw new Error(error.message)
+  }
+  return { ok: true, date, sessionTime }
 }
 
 export async function addSupabaseManualBox({ date, sessionTime, bbox, note = '' }) {
@@ -285,6 +367,11 @@ export function subscribeSupabaseAnalysis(onChange) {
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'pot_zones' },
+      () => onChange(),
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'session_pot_zones' },
       () => onChange(),
     )
     .subscribe()

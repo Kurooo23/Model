@@ -7,9 +7,11 @@ import {
   VARIETY_PRESETS,
   addSupabaseManualBox,
   deleteSupabaseManualBox,
+  deleteSupabaseSessionPotZones,
   fetchSupabaseAnalysis,
   isSupabaseEnabled,
   saveSupabasePotZones,
+  saveSupabaseSessionPotZones,
   subscribeSupabaseAnalysis,
 } from '@/config/supabase'
 import { getWitaDateString } from '@/config/wita'
@@ -48,131 +50,6 @@ const harvestTargetIndex = computed(() =>
 const capturedSessions = computed(() => analysisPayload.value?.capturedSessions ?? [])
 const manualBoxes = computed(() => analysisPayload.value?.manualBoxes ?? [])
 
-// Penanda varietas tiap pot (Bara / Pelita / Juwita) yang bisa diatur langsung dari web
-const varietyOptions = [
-  { value: 'bara', label: 'Bara (ref 35 → 40)' },
-  { value: 'pelita', label: 'Pelita (ref 40 → 40)' },
-  { value: 'juwita', label: 'Juwita (ref 32 → 40)' },
-]
-const editablePotZones = ref(DEFAULT_POT_ZONES.map((z) => ({ ...z })))
-const showPotZonesOverlay = ref(true)
-const isSavingPotZones = ref(false)
-const potZonesDirty = ref(false)
-
-watch(
-  () => analysisPayload.value?.potZones,
-  (incoming) => {
-    if (Array.isArray(incoming) && incoming.length > 0 && !potZonesDirty.value) {
-      editablePotZones.value = incoming.map((z) => ({ ...z }))
-    }
-  },
-  { immediate: true },
-)
-
-function handlePotVarietyChange(index, newVariety) {
-  const preset = VARIETY_PRESETS[newVariety] || VARIETY_PRESETS.pelita
-  editablePotZones.value = editablePotZones.value.map((z, idx) =>
-    idx === index
-      ? {
-          ...z,
-          variety: newVariety,
-          ripeRefIndex: preset.ripeRefIndex,
-          unripeThresholdIndex: preset.unripeThresholdIndex,
-        }
-      : z,
-  )
-  potZonesDirty.value = true
-}
-
-function formatVarietyName(variety) {
-  const v = String(variety || '').toLowerCase()
-  return VARIETY_PRESETS[v]?.label || (v ? v.charAt(0).toUpperCase() + v.slice(1) : '-')
-}
-
-async function savePotZonesConfig() {
-  if (isSavingPotZones.value) return
-  isSavingPotZones.value = true
-  manualBoxFeedback.value = {
-    tone: 'info',
-    message: isSupabaseEnabled
-      ? 'Menyimpan penanda varietas pot ke Supabase...'
-      : 'Menyimpan varietas pot & menghitung ulang kematangan semua buah...',
-  }
-
-  try {
-    const payloadZones = editablePotZones.value.map((z) => {
-      const preset = VARIETY_PRESETS[z.variety] || VARIETY_PRESETS.pelita
-      return {
-        id: z.id,
-        variety: z.variety,
-        xMin: z.xMin,
-        xMax: z.xMax,
-        ripeRefIndex: preset.ripeRefIndex,
-        unripeThresholdIndex: preset.unripeThresholdIndex,
-      }
-    })
-
-    if (isSupabaseEnabled) {
-      await saveSupabasePotZones(payloadZones)
-      potZonesDirty.value = false
-      await fetchAnalysisData()
-      manualBoxFeedback.value = {
-        tone: 'ok',
-        message:
-          'Varietas pot tersimpan di Supabase. Jalankan `sync-manual` (atau sesi cloud berikutnya) untuk menghitung ulang kematangan sesuai varietas baru.',
-      }
-      return
-    }
-
-    const response = await fetch(buildApiUrl('/analysis/pot-zones'), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        potZones: payloadZones,
-        date: selectedDate.value,
-      }),
-    })
-    const payload = await response.json()
-    if (!response.ok || !payload.ok) {
-      manualBoxFeedback.value = {
-        tone: 'error',
-        message: payload.message || 'Gagal menyimpan varietas pot ke backend.',
-      }
-      return
-    }
-    potZonesDirty.value = false
-    await fetchAnalysisData()
-    manualBoxFeedback.value = {
-      tone: 'ok',
-      message: payload.recomputed
-        ? 'Varietas pot tersimpan dan seluruh buah pada tanggal ini sudah dihitung ulang.'
-        : 'Varietas pot berhasil disimpan di analyzer/config.json.',
-    }
-  } catch (err) {
-    manualBoxFeedback.value = {
-      tone: 'error',
-      message:
-        err instanceof Error
-          ? `Gagal menyimpan varietas pot: ${err.message}`
-          : 'Gagal menyimpan varietas pot.',
-    }
-  } finally {
-    isSavingPotZones.value = false
-  }
-}
-
-// Mode tampilan gambar: 'segmented' (overlay kontur GrabCut) atau 'original' (foto asli)
-const imageViewMode = ref('segmented')
-const hoveredTrack = ref(null)
-
-// Mode menggambar kotak cabai manual
-const isDrawingMode = ref(false)
-const isSavingManualBox = ref(false)
-const manualBoxFeedback = ref(null) // { tone: 'ok' | 'error' | 'info', message: string }
-const visualStageRef = ref(null)
-const dragStart = ref(null)
-const draftRect = ref(null)
-
 const activeVisualSession = computed(() => {
   const sessions = report.value?.sessions ?? []
   if (sessions.length) {
@@ -201,6 +78,247 @@ const activeVisualSession = computed(() => {
     segmentedImageUrl: null,
   }
 })
+
+// Penanda varietas tiap pot (Bara / Pelita / Juwita) yang bisa diatur langsung dari web
+const varietyOptions = [
+  { value: 'bara', label: 'Bara (ref 35 → 40)' },
+  { value: 'pelita', label: 'Pelita (ref 40 → 40)' },
+  { value: 'juwita', label: 'Juwita (ref 32 → 40)' },
+]
+const editablePotZones = ref(DEFAULT_POT_ZONES.map((z) => ({ ...z })))
+const showPotZonesOverlay = ref(true)
+const isSavingPotZones = ref(false)
+const potZonesDirty = ref(false)
+
+const sessionPotZonesMap = computed(() => analysisPayload.value?.sessionPotZones ?? {})
+const activeSessionKey = computed(() => {
+  const sess = activeVisualSession.value
+  if (!sess?.date || !sess?.sessionTime) return ''
+  return `${sess.date}|${sess.sessionTime}`
+})
+const activeSessionHasCustomPots = computed(() => {
+  const sTime = activeVisualSession.value?.sessionTime
+  if (!sTime) return false
+  const list = sessionPotZonesMap.value[sTime]
+  return Array.isArray(list) && list.length > 0
+})
+
+function syncEditablePotZonesFromPayload(force = false) {
+  if (potZonesDirty.value && !force) return
+  const sTime = activeVisualSession.value?.sessionTime
+  const sessionOverride = sTime ? sessionPotZonesMap.value[sTime] : null
+  const source =
+    Array.isArray(sessionOverride) && sessionOverride.length > 0
+      ? sessionOverride
+      : Array.isArray(analysisPayload.value?.potZones) && analysisPayload.value.potZones.length > 0
+        ? analysisPayload.value.potZones
+        : DEFAULT_POT_ZONES
+  editablePotZones.value = source.map((z) => ({ ...z }))
+  if (force) potZonesDirty.value = false
+}
+
+watch(
+  [() => analysisPayload.value?.potZones, sessionPotZonesMap],
+  () => syncEditablePotZonesFromPayload(false),
+  { immediate: true },
+)
+
+watch(activeSessionKey, () => {
+  syncEditablePotZonesFromPayload(true)
+})
+
+function handlePotVarietyChange(index, newVariety) {
+  const preset = VARIETY_PRESETS[newVariety] || VARIETY_PRESETS.pelita
+  editablePotZones.value = editablePotZones.value.map((z, idx) =>
+    idx === index
+      ? {
+          ...z,
+          variety: newVariety,
+          ripeRefIndex: preset.ripeRefIndex,
+          unripeThresholdIndex: preset.unripeThresholdIndex,
+        }
+      : z,
+  )
+  potZonesDirty.value = true
+}
+
+function handleDividerChange(dividerIndex, rawPercent) {
+  // dividerIndex 0 = batas Pot A|B (antara zone[0] dan zone[1]), 1 = batas Pot B|C (antara zone[1] dan zone[2])
+  const zones = editablePotZones.value.map((z) => ({ ...z }))
+  if (dividerIndex < 0 || dividerIndex >= zones.length - 1) return
+  const left = zones[dividerIndex]
+  const right = zones[dividerIndex + 1]
+  const minWidth = 0.1
+  const minVal = left.xMin + minWidth
+  const maxVal = right.xMax - minWidth
+  const parsed = Math.max(minVal, Math.min(maxVal, Number(rawPercent) / 100))
+  const rounded = Number(parsed.toFixed(2))
+  left.xMax = rounded
+  right.xMin = rounded
+  editablePotZones.value = zones
+  potZonesDirty.value = true
+}
+
+function formatVarietyName(variety) {
+  const v = String(variety || '').toLowerCase()
+  return VARIETY_PRESETS[v]?.label || (v ? v.charAt(0).toUpperCase() + v.slice(1) : '-')
+}
+
+async function savePotZonesConfig(scope = 'session') {
+  if (isSavingPotZones.value) return
+  const sess = activeVisualSession.value
+  const effectiveScope = scope === 'session' && sess?.sessionTime ? 'session' : 'global'
+
+  isSavingPotZones.value = true
+  manualBoxFeedback.value = {
+    tone: 'info',
+    message:
+      effectiveScope === 'session'
+        ? isSupabaseEnabled
+          ? `Menyimpan edit zona pot khusus sesi ${sess.date} (${sess.sessionTime} WITA) ke Supabase...`
+          : `Menyimpan zona pot sesi ${sess.sessionTime} WITA & menghitung ulang kematangan...`
+        : isSupabaseEnabled
+          ? 'Menyimpan zona pot default ke Supabase...'
+          : 'Menyimpan zona pot default & menghitung ulang kematangan...',
+  }
+
+  try {
+    const payloadZones = editablePotZones.value.map((z) => {
+      const preset = VARIETY_PRESETS[z.variety] || VARIETY_PRESETS.pelita
+      return {
+        id: z.id,
+        variety: z.variety,
+        xMin: z.xMin,
+        xMax: z.xMax,
+        ripeRefIndex: preset.ripeRefIndex,
+        unripeThresholdIndex: preset.unripeThresholdIndex,
+      }
+    })
+
+    if (isSupabaseEnabled) {
+      if (effectiveScope === 'session') {
+        await saveSupabaseSessionPotZones({
+          date: sess.date,
+          sessionTime: sess.sessionTime,
+          potZones: payloadZones,
+        })
+      } else {
+        await saveSupabasePotZones(payloadZones)
+      }
+      potZonesDirty.value = false
+      await fetchAnalysisData()
+      manualBoxFeedback.value = {
+        tone: 'ok',
+        message:
+          effectiveScope === 'session'
+            ? `Edit pot khusus sesi ${sess.date} (${sess.sessionTime} WITA) tersimpan di Supabase. Jalankan \`sync-manual\` untuk menghitung ulang kematangan sesi ini tanpa mengubah sesi lain.`
+            : 'Konfigurasi pot default tersimpan di Supabase untuk sesi-sesi berikutnya.',
+      }
+      return
+    }
+
+    const response = await fetch(buildApiUrl('/analysis/pot-zones'), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        potZones: payloadZones,
+        date: sess?.date || selectedDate.value,
+        sessionTime: effectiveScope === 'session' ? sess.sessionTime : undefined,
+        scope: effectiveScope,
+      }),
+    })
+    const payload = await response.json()
+    if (!response.ok || !payload.ok) {
+      manualBoxFeedback.value = {
+        tone: 'error',
+        message: payload.message || 'Gagal menyimpan zona pot ke backend.',
+      }
+      return
+    }
+    potZonesDirty.value = false
+    await fetchAnalysisData()
+    manualBoxFeedback.value = {
+      tone: 'ok',
+      message:
+        effectiveScope === 'session'
+          ? `Zona pot sesi ${sess.sessionTime} WITA tersimpan & seluruh buah pada tanggal ini sudah dihitung ulang.`
+          : payload.recomputed
+            ? 'Zona pot default tersimpan & seluruh buah pada tanggal ini sudah dihitung ulang.'
+            : 'Zona pot default berhasil disimpan di analyzer/config.json.',
+    }
+  } catch (err) {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message:
+        err instanceof Error
+          ? `Gagal menyimpan zona pot: ${err.message}`
+          : 'Gagal menyimpan zona pot.',
+    }
+  } finally {
+    isSavingPotZones.value = false
+  }
+}
+
+async function resetSessionPotZones() {
+  const sess = activeVisualSession.value
+  if (!sess?.date || !sess?.sessionTime || isSavingPotZones.value) return
+  isSavingPotZones.value = true
+  manualBoxFeedback.value = {
+    tone: 'info',
+    message: `Mengembalikan zona pot sesi ${sess.sessionTime} WITA ke default...`,
+  }
+  try {
+    if (isSupabaseEnabled) {
+      await deleteSupabaseSessionPotZones({ date: sess.date, sessionTime: sess.sessionTime })
+      potZonesDirty.value = false
+      await fetchAnalysisData()
+      manualBoxFeedback.value = {
+        tone: 'ok',
+        message: `Edit khusus sesi ${sess.sessionTime} WITA dihapus (kembali ke default). Jalankan \`sync-manual\` untuk menghitung ulang.`,
+      }
+      return
+    }
+
+    const query = new URLSearchParams({ date: sess.date, sessionTime: sess.sessionTime })
+    const response = await fetch(buildApiUrl(`/analysis/pot-zones?${query.toString()}`), {
+      method: 'DELETE',
+    })
+    const payload = await response.json()
+    if (!response.ok || !payload.ok) {
+      manualBoxFeedback.value = {
+        tone: 'error',
+        message: payload.message || 'Gagal mereset zona pot sesi.',
+      }
+      return
+    }
+    potZonesDirty.value = false
+    await fetchAnalysisData()
+    manualBoxFeedback.value = {
+      tone: 'ok',
+      message: `Zona pot sesi ${sess.sessionTime} WITA kembali ke default dan hasil analisis sudah dihitung ulang.`,
+    }
+  } catch (err) {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message:
+        err instanceof Error ? `Gagal mereset zona pot: ${err.message}` : 'Gagal mereset zona pot.',
+    }
+  } finally {
+    isSavingPotZones.value = false
+  }
+}
+
+// Mode tampilan gambar: 'segmented' (overlay kontur GrabCut) atau 'original' (foto asli)
+const imageViewMode = ref('segmented')
+const hoveredTrack = ref(null)
+
+// Mode menggambar kotak cabai manual
+const isDrawingMode = ref(false)
+const isSavingManualBox = ref(false)
+const manualBoxFeedback = ref(null) // { tone: 'ok' | 'error' | 'info', message: string }
+const visualStageRef = ref(null)
+const dragStart = ref(null)
+const draftRect = ref(null)
 
 function resolveImageSrc(rawPath, cacheTag = null) {
   if (!rawPath) return ''
@@ -964,7 +1082,53 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="pot-zones-bar" aria-label="Pengaturan varietas tiap pot">
+        <div class="pot-zones-bar" aria-label="Edit varietas dan batas posisi tiap pot per sesi">
+          <div class="pot-zones-bar__header">
+            <div class="pot-zones-bar__title-row">
+              <strong>Edit Data Per Pot</strong>
+              <span class="pot-zones-bar__session mono">
+                Sesi {{ activeVisualSession?.date }} · {{ activeVisualSession?.sessionTime }} WITA
+              </span>
+              <span
+                class="pot-zones-bar__badge"
+                :class="
+                  activeSessionHasCustomPots
+                    ? 'pot-zones-bar__badge--custom'
+                    : 'pot-zones-bar__badge--default'
+                "
+              >
+                {{ activeSessionHasCustomPots ? 'Khusus Sesi Ini' : 'Mengikuti Default' }}
+              </span>
+            </div>
+            <div class="pot-zones-bar__actions">
+              <button
+                v-if="activeSessionHasCustomPots"
+                type="button"
+                class="btn btn--secondary pot-zones-bar__btn"
+                :disabled="isSavingPotZones"
+                @click="resetSessionPotZones"
+              >
+                Reset ke Default
+              </button>
+              <button
+                type="button"
+                class="btn btn--secondary pot-zones-bar__btn"
+                :disabled="isSavingPotZones || !potZonesDirty"
+                @click="savePotZonesConfig('global')"
+              >
+                Jadikan Default
+              </button>
+              <button
+                type="button"
+                class="btn btn--primary pot-zones-bar__save"
+                :disabled="isSavingPotZones || !potZonesDirty"
+                @click="savePotZonesConfig('session')"
+              >
+                {{ isSavingPotZones ? 'Menyimpan...' : 'Simpan Sesi Ini' }}
+              </button>
+            </div>
+          </div>
+
           <div class="pot-zones-bar__items">
             <label
               v-for="(zone, idx) in editablePotZones"
@@ -989,14 +1153,29 @@ onBeforeUnmount(() => {
               </select>
             </label>
           </div>
-          <button
-            type="button"
-            class="btn btn--primary pot-zones-bar__save"
-            :disabled="isSavingPotZones || !potZonesDirty"
-            @click="savePotZonesConfig"
-          >
-            {{ isSavingPotZones ? 'Menyimpan...' : 'Simpan & Hitung Ulang' }}
-          </button>
+
+          <div v-if="editablePotZones.length >= 2" class="pot-zones-bar__dividers">
+            <label
+              v-for="(zone, idx) in editablePotZones.slice(0, -1)"
+              :key="`slider-${zone.id}`"
+              class="pot-divider-control"
+            >
+              <span class="pot-divider-control__label">
+                Geser batas {{ zone.id }} | {{ editablePotZones[idx + 1].id }}
+                <strong class="mono">{{ Math.round(zone.xMax * 100) }}%</strong>
+              </span>
+              <input
+                type="range"
+                :min="Math.round((zone.xMin + 0.1) * 100)"
+                :max="Math.round((editablePotZones[idx + 1].xMax - 0.1) * 100)"
+                step="1"
+                :value="Math.round(zone.xMax * 100)"
+                :disabled="isSavingPotZones"
+                class="pot-divider-control__slider"
+                @input="handleDividerChange(idx, $event.target.value)"
+              />
+            </label>
+          </div>
         </div>
 
         <p
@@ -1622,22 +1801,100 @@ onBeforeUnmount(() => {
 
 .pot-zones-bar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: space-between;
+  flex-direction: column;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 12px 14px;
   margin-bottom: 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);
 }
 
+.pot-zones-bar__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pot-zones-bar__title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.875rem;
+}
+
+.pot-zones-bar__session {
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+}
+
+.pot-zones-bar__badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.pot-zones-bar__badge--custom {
+  background: rgba(217, 119, 6, 0.16);
+  color: #b45309;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+}
+
+.pot-zones-bar__badge--default {
+  background: rgba(107, 114, 128, 0.12);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+.pot-zones-bar__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pot-zones-bar__btn,
+.pot-zones-bar__save {
+  min-height: 34px;
+  padding: 5px 12px;
+  font-size: 0.8125rem;
+}
+
 .pot-zones-bar__items {
   display: grid;
   grid-template-columns: repeat(3, minmax(150px, 1fr));
   gap: 10px;
-  flex: 1 1 460px;
+}
+
+.pot-zones-bar__dividers {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(180px, 1fr));
+  gap: 12px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.pot-divider-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.pot-divider-control__label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.pot-divider-control__slider {
+  width: 100%;
+  accent-color: var(--color-core);
+  cursor: pointer;
 }
 
 .pot-zone-item {
@@ -1670,12 +1927,6 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.pot-zones-bar__save {
-  min-height: 36px;
-  padding: 6px 14px;
-  font-size: 0.875rem;
-}
-
 .pot-zone-badges {
   position: absolute;
   top: 8px;
@@ -1702,7 +1953,8 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 640px) {
-  .pot-zones-bar__items {
+  .pot-zones-bar__items,
+  .pot-zones-bar__dividers {
     grid-template-columns: 1fr;
   }
 }

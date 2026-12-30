@@ -18,7 +18,7 @@ from chili_analyzer.color_analysis import (
     enrich_detections_with_grabcut,
     render_grabcut_overlay,
 )
-from chili_analyzer.config import AnalyzerConfig
+from chili_analyzer.config import AnalyzerConfig, PotZone
 from chili_analyzer.inference import RtDetrEngine, onnxruntime_available
 from chili_analyzer.spatiotemporal import (
     BoundingBox,
@@ -141,6 +141,37 @@ def load_local_manual_boxes(manual_boxes_path: Path | None) -> list[dict]:
         return []
 
 
+def load_local_session_pot_zones(
+    session_pot_zones_path: Path | None,
+) -> dict[tuple[str, str], list[PotZone]]:
+    if session_pot_zones_path is None or not session_pot_zones_path.exists():
+        return {}
+    try:
+        parsed = json.loads(session_pot_zones_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+
+    result: dict[tuple[str, str], list[PotZone]] = {}
+    for raw_key, raw_zones in parsed.items():
+        if not isinstance(raw_key, str) or "|" not in raw_key or not isinstance(raw_zones, list):
+            continue
+        date_part, time_part = raw_key.split("|", 1)
+        zones: list[PotZone] = []
+        for item in raw_zones:
+            if not isinstance(item, dict):
+                continue
+            try:
+                zones.append(PotZone.from_dict(item))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if zones:
+            zones.sort(key=lambda z: z.x_min)
+            result[(date_part.strip(), time_part.strip())] = zones
+    return result
+
+
 def _match_manual_entries_for_frame(
     frame: CapturedFrame,
     manual_entries: list[dict],
@@ -213,6 +244,7 @@ def _cmd_analyze(
     output_dir: Path,
     target_date: str,
     manual_boxes_path: Path | None = None,
+    session_pot_zones_path: Path | None = None,
 ) -> int:
     threads = config.effective_threads()
     model_path = resolve_model_path(config_path, config.model_path)
@@ -258,17 +290,26 @@ def _cmd_analyze(
         return 1
 
     manual_entries = load_local_manual_boxes(manual_boxes_path)
+    resolved_spz_path = session_pot_zones_path or (output_dir / "session_pot_zones.json")
+    session_pot_zones = load_local_session_pot_zones(resolved_spz_path)
     sessions: list[SessionDetections] = []
     for frame, auto_dets in zip(frames, predictions, strict=True):
+        override_zones = session_pot_zones.get((frame.date, frame.session_time))
+        frame_cfg = config.with_pot_zones(override_zones) if override_zones else config
+        effective_auto = (
+            enrich_detections_with_grabcut(frame.path, auto_dets, frame_cfg)
+            if override_zones and auto_dets and frame.path.exists()
+            else auto_dets
+        )
         manual_raw = _match_manual_entries_for_frame(frame, manual_entries)
         manual_enriched = (
-            enrich_detections_with_grabcut(frame.path, manual_raw, config)
+            enrich_detections_with_grabcut(frame.path, manual_raw, frame_cfg)
             if manual_raw
             else []
         )
-        merged = [*auto_dets, *manual_enriched]
+        merged = [*effective_auto, *manual_enriched]
         seg_url = (
-            _render_local_overlay(frame, merged, config, output_dir)
+            _render_local_overlay(frame, merged, frame_cfg, output_dir)
             if frame.date == target_date and merged
             else None
         )
@@ -316,6 +357,7 @@ def _cmd_recompute_local(
     output_dir: Path,
     target_date: str,
     manual_boxes_path: Path | None,
+    session_pot_zones_path: Path | None = None,
 ) -> int:
     """Menghitung ulang GrabCut + CIE L*a*b* + tracking spasio-temporal lokal untuk kotak manual
     (menggabungkan deteksi RT-DETR yang sudah ada jika tersedia, tanpa mewajibkan model .onnx)."""
@@ -348,21 +390,25 @@ def _cmd_recompute_local(
             pass
 
     manual_entries = load_local_manual_boxes(manual_boxes_path)
+    resolved_spz_path = session_pot_zones_path or (output_dir / "session_pot_zones.json")
+    session_pot_zones = load_local_session_pot_zones(resolved_spz_path)
     sessions: list[SessionDetections] = []
     manual_total = 0
 
     for frame in frames:
+        override_zones = session_pot_zones.get((frame.date, frame.session_time))
+        frame_cfg = config.with_pot_zones(override_zones) if override_zones else config
         prev = existing_by_path.get(frame.relative_path)
         prev_auto_dets = [d for d in (prev.detections if prev else []) if d.source != "manual"]
         manual_raw = _match_manual_entries_for_frame(frame, manual_entries)
         # Hitung ulang GrabCut + normalisasi varietas pot pada sesi tanggal target
-        # agar perubahan varietas Pot A/B/C (Bara / Pelita / Juwita) langsung berlaku ke semua buah
+        # agar perubahan varietas/batas Pot A/B/C per sesi (Bara / Pelita / Juwita) langsung berlaku ke semua buah
         if frame.date == target_date and prev_auto_dets and frame.path.exists():
-            auto_dets = enrich_detections_with_grabcut(frame.path, prev_auto_dets, config)
+            auto_dets = enrich_detections_with_grabcut(frame.path, prev_auto_dets, frame_cfg)
         else:
             auto_dets = prev_auto_dets
         manual_enriched = (
-            enrich_detections_with_grabcut(frame.path, manual_raw, config)
+            enrich_detections_with_grabcut(frame.path, manual_raw, frame_cfg)
             if manual_raw
             else []
         )
@@ -374,7 +420,7 @@ def _cmd_recompute_local(
             continue
 
         seg_url = (
-            _render_local_overlay(frame, merged, config, output_dir)
+            _render_local_overlay(frame, merged, frame_cfg, output_dir)
             if frame.date == target_date and merged
             else (prev.segmented_image_url if prev else None)
         )
@@ -481,6 +527,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_p.add_argument("--output-dir", type=Path, required=True)
     analyze_p.add_argument("--date", type=str, required=True)
     analyze_p.add_argument("--manual-boxes", type=Path, default=None)
+    analyze_p.add_argument("--session-pot-zones", type=Path, default=None)
 
     recompute_p = sub.add_parser(
         "recompute-local",
@@ -491,6 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     recompute_p.add_argument("--output-dir", type=Path, required=True)
     recompute_p.add_argument("--date", type=str, required=True)
     recompute_p.add_argument("--manual-boxes", type=Path, default=None)
+    recompute_p.add_argument("--session-pot-zones", type=Path, default=None)
 
     sync_manual_p = sub.add_parser(
         "sync-manual",
@@ -661,6 +709,7 @@ def main(argv: list[str] | None = None) -> int:
             args.output_dir,
             args.date,
             args.manual_boxes,
+            args.session_pot_zones,
         )
     if args.command == "recompute-local":
         return _cmd_recompute_local(
@@ -669,6 +718,7 @@ def main(argv: list[str] | None = None) -> int:
             args.output_dir,
             args.date,
             args.manual_boxes,
+            args.session_pot_zones,
         )
     if args.command == "track-json":
         return _cmd_track_json(config, args.input, args.output, args.date)

@@ -578,3 +578,95 @@ def test_recompute_local_recalculates_auto_detections_when_pot_variety_changes(t
     assert obs_bara["variety"] == "bara"
     assert obs_bara["stage"] == "Matang"
     assert obs_bara["maturityIndex"] > obs_pelita["maturityIndex"]
+
+
+def test_recompute_local_applies_session_pot_zones_override_without_affecting_other_sessions(tmp_path):
+    captures_dir = tmp_path / "captures"
+    day_dir = captures_dir / "2026-12-30"
+    day_dir.mkdir(parents=True)
+    output_dir = tmp_path / "results"
+    output_dir.mkdir()
+
+    # Dua sesi pada tanggal yang sama (08:00 dan 13:00) dengan warna cabai merah identik (Im_raw ~ 36) di sisi kiri (cx ~ 0.18)
+    img = np.full((200, 300, 3), (145, 145, 145), dtype=np.uint8)
+    cv2.ellipse(img, (54, 100), (14, 36), 0, 0, 360, (35, 36, 185), -1)
+    cv2.imwrite(str(day_dir / "30122026_080000_foto.jpg"), img)
+    cv2.imwrite(str(day_dir / "30122026_130000_foto.jpg"), img)
+
+    existing_report = {
+        "targetDate": "2026-12-30",
+        "sessions": [
+            {
+                "date": "2026-12-30",
+                "sessionTime": "08:00",
+                "timestampEpochSec": parse_wita_epoch("2026-12-30", "080000"),
+                "imagePath": "2026-12-30/30122026_080000_foto.jpg",
+                "detections": [
+                    {
+                        "classId": 0,
+                        "className": "cabai",
+                        "maturityIndex": 0.0,
+                        "confidence": 0.92,
+                        "bbox": {"x1": 0.11, "y1": 0.28, "x2": 0.25, "y2": 0.72},
+                        "isAnomaly": False,
+                        "source": "auto",
+                    }
+                ],
+            },
+            {
+                "date": "2026-12-30",
+                "sessionTime": "13:00",
+                "timestampEpochSec": parse_wita_epoch("2026-12-30", "130000"),
+                "imagePath": "2026-12-30/30122026_130000_foto.jpg",
+                "detections": [
+                    {
+                        "classId": 0,
+                        "className": "cabai",
+                        "maturityIndex": 0.0,
+                        "confidence": 0.92,
+                        "bbox": {"x1": 0.11, "y1": 0.28, "x2": 0.25, "y2": 0.72},
+                        "isAnomaly": False,
+                        "source": "auto",
+                    }
+                ],
+            },
+        ],
+    }
+    (output_dir / "2026-12-30.json").write_text(json.dumps(existing_report), encoding="utf-8")
+
+    # Default global: Pot A = bara. Khusus sesi 13:00 (setelah pot dipindah), Pot A ditukar jadi pelita dengan batas geser ke 0.42
+    spz_path = output_dir / "session_pot_zones.json"
+    spz_path.write_text(
+        json.dumps(
+            {
+                "2026-12-30|13:00": [
+                    {"id": "Pot A", "variety": "pelita", "xMin": 0.0, "xMax": 0.42},
+                    {"id": "Pot B", "variety": "bara", "xMin": 0.42, "xMax": 0.72},
+                    {"id": "Pot C", "variety": "bara", "xMin": 0.72, "xMax": 1.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli_main(
+        [
+            "recompute-local",
+            "--captures-dir",
+            str(captures_dir),
+            "--output-dir",
+            str(output_dir),
+            "--date",
+            "2026-12-30",
+            "--session-pot-zones",
+            str(spz_path),
+        ]
+    )
+    assert rc == 0
+
+    rep = json.loads((output_dir / "2026-12-30.json").read_text(encoding="utf-8"))
+    obs_by_time = {o["sessionTime"]: o for o in rep["tracks"][0]["observations"]}
+    assert obs_by_time["08:00"]["variety"] == "bara"
+    assert obs_by_time["08:00"]["stage"] == "Matang"
+    assert obs_by_time["13:00"]["variety"] == "pelita"
+    assert obs_by_time["13:00"]["stage"] == "Setengah Matang"

@@ -11,6 +11,7 @@ const ANALYZER_DIR = path.join(ROOT_DIR, 'analyzer');
 const CAPTURES_DIR = path.join(__dirname, 'captures');
 const RESULTS_DIR = path.join(__dirname, 'results');
 const MANUAL_BOXES_FILE = path.join(RESULTS_DIR, 'manual_boxes.json');
+const SESSION_POT_ZONES_FILE = path.join(RESULTS_DIR, 'session_pot_zones.json');
 
 const VARIETY_PRESETS = {
   bara: { ripeRefIndex: 35.0, unripeThresholdIndex: 0.0 },
@@ -207,6 +208,7 @@ function getAnalysis({ date, session = 'all' }) {
 
   const manualBoxes = getManualBoxes(date);
   const potZones = getPotZones();
+  const sessionPotZones = getSessionPotZones(date);
 
   return {
     status,
@@ -220,6 +222,7 @@ function getAnalysis({ date, session = 'all' }) {
     capturedSessions,
     manualBoxes,
     potZones,
+    sessionPotZones,
     report,
     message,
   };
@@ -272,13 +275,75 @@ function getPotZones() {
   return DEFAULT_POT_ZONES.map((z) => ({ ...z }));
 }
 
-async function savePotZones({ potZones, date }) {
+function readAllSessionPotZones() {
+  if (!fs.existsSync(SESSION_POT_ZONES_FILE)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(SESSION_POT_ZONES_FILE, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeAllSessionPotZones(map) {
+  fs.mkdirSync(RESULTS_DIR, { recursive: true });
+  fs.writeFileSync(SESSION_POT_ZONES_FILE, JSON.stringify(map, null, 2) + '\n', 'utf8');
+}
+
+function getSessionPotZones(date) {
+  const all = readAllSessionPotZones();
+  if (!date) return all;
+  const out = {};
+  const prefix = `${date}|`;
+  for (const [key, rawZones] of Object.entries(all)) {
+    if (!key.startsWith(prefix)) continue;
+    const sessionTime = key.slice(prefix.length);
+    const normalized = normalizePotZones(rawZones);
+    if (sessionTime && normalized) {
+      out[sessionTime] = normalized;
+    }
+  }
+  return out;
+}
+
+async function savePotZones({ potZones, date, sessionTime, scope = 'global' }) {
   const normalized = normalizePotZones(potZones);
   if (!normalized) {
     return {
       ok: false,
       status: 'invalid_input',
       message: 'Konfigurasi potZones tidak valid (pastikan xMin < xMax dan varietas bara/pelita/juwita).',
+    };
+  }
+
+  const normalizedScope = scope === 'session' ? 'session' : 'global';
+  if (normalizedScope === 'session') {
+    if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return {
+        ok: false,
+        status: 'invalid_input',
+        message: 'Tanggal (YYYY-MM-DD) wajib diisi untuk menyimpan pot per sesi.',
+      };
+    }
+    const cleanTime = typeof sessionTime === 'string' ? sessionTime.trim() : '';
+    if (!cleanTime) {
+      return {
+        ok: false,
+        status: 'invalid_input',
+        message: 'Jam sesi (sessionTime) wajib diisi untuk menyimpan pot per sesi.',
+      };
+    }
+    const all = readAllSessionPotZones();
+    all[`${date}|${cleanTime}`] = normalized;
+    writeAllSessionPotZones(all);
+
+    const recomputed = await recomputeLocalAnalysis(date);
+    return {
+      ...recomputed,
+      scope: 'session',
+      sessionTime: cleanTime,
+      potZones: getPotZones(),
+      sessionPotZones: getSessionPotZones(date),
     };
   }
 
@@ -300,14 +365,40 @@ async function savePotZones({ potZones, date }) {
     const recomputed = await recomputeLocalAnalysis(date);
     return {
       ...recomputed,
+      scope: 'global',
       potZones: normalized,
+      sessionPotZones: getSessionPotZones(date),
     };
   }
 
   return {
     ok: true,
     recomputed: false,
+    scope: 'global',
     potZones: normalized,
+  };
+}
+
+async function deleteSessionPotZones({ date, sessionTime }) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return { ok: false, status: 'invalid_input', message: 'Tanggal (YYYY-MM-DD) tidak valid.' };
+  }
+  const cleanTime = typeof sessionTime === 'string' ? sessionTime.trim() : '';
+  if (!cleanTime) {
+    return { ok: false, status: 'invalid_input', message: 'Jam sesi (sessionTime) wajib diisi.' };
+  }
+  const all = readAllSessionPotZones();
+  const key = `${date}|${cleanTime}`;
+  if (Object.prototype.hasOwnProperty.call(all, key)) {
+    delete all[key];
+    writeAllSessionPotZones(all);
+  }
+  const recomputed = await recomputeLocalAnalysis(date);
+  return {
+    ...recomputed,
+    resetSessionTime: cleanTime,
+    potZones: getPotZones(),
+    sessionPotZones: getSessionPotZones(date),
   };
 }
 
@@ -375,7 +466,9 @@ function recomputeLocalAnalysis(date) {
       '--date',
       date,
       '--manual-boxes',
-      MANUAL_BOXES_FILE
+      MANUAL_BOXES_FILE,
+      '--session-pot-zones',
+      SESSION_POT_ZONES_FILE
     );
 
     const proc = spawn(worker.pythonExe, args, { cwd: ANALYZER_DIR });
@@ -495,7 +588,9 @@ function runAnalysis(date) {
       '--date',
       date,
       '--manual-boxes',
-      MANUAL_BOXES_FILE
+      MANUAL_BOXES_FILE,
+      '--session-pot-zones',
+      SESSION_POT_ZONES_FILE
     );
 
     const proc = spawn(worker.pythonExe, args, { cwd: ANALYZER_DIR });
@@ -541,7 +636,9 @@ module.exports = {
   addManualBox,
   deleteManualBox,
   getPotZones,
+  getSessionPotZones,
   savePotZones,
+  deleteSessionPotZones,
   scanCapturedSessions,
   CAPTURES_DIR,
   RESULTS_DIR,

@@ -169,6 +169,14 @@ def check_supabase_connection(url: str | None = None, key: str | None = None) ->
     except Exception:
         pot_zones_ready = False
 
+    session_pot_zones_ready = False
+    try:
+        spz_resp = client.table("session_pot_zones").select("*", count="exact").limit(1).execute()
+        tables_status["session_pot_zones"] = int(spz_resp.count or 0)
+        session_pot_zones_ready = True
+    except Exception:
+        session_pot_zones_ready = False
+
     buckets = client.storage.list_buckets()
     bucket_names = [
         b.name if hasattr(b, "name") else b.get("name", "")
@@ -181,6 +189,7 @@ def check_supabase_connection(url: str | None = None, key: str | None = None) ->
         "tables": tables_status,
         "manualBoxesTableReady": manual_boxes_ready,
         "potZonesTableReady": pot_zones_ready,
+        "sessionPotZonesTableReady": session_pot_zones_ready,
         "capturesBucketReady": STORAGE_BUCKET in bucket_names,
         "bucketsFound": bucket_names,
     }
@@ -223,6 +232,55 @@ def _apply_supabase_pot_zones(client, config: AnalyzerConfig) -> AnalyzerConfig:
     except Exception:
         pass
     return config
+
+
+def _load_session_pot_zones_supabase(
+    client, target_date: str
+) -> dict[tuple[str, str], list[PotZone]]:
+    """Membaca override varietas & batas pot per sesi dari tabel session_pot_zones Supabase."""
+    try:
+        resp = (
+            client.table("session_pot_zones")
+            .select(
+                "capture_date, session_time, pot_id, variety, x_min, x_max, ripe_ref_index, unripe_threshold_index"
+            )
+            .lte("capture_date", target_date)
+            .order("x_min")
+            .execute()
+        )
+        rows = resp.data or []
+    except Exception:
+        return {}
+
+    grouped: dict[tuple[str, str], list[PotZone]] = {}
+    for row in rows:
+        try:
+            key = (str(row["capture_date"]), str(row["session_time"]))
+            zone = PotZone.from_dict(
+                {
+                    "id": row["pot_id"],
+                    "variety": row["variety"],
+                    "xMin": row["x_min"],
+                    "xMax": row["x_max"],
+                    **(
+                        {"ripeRefIndex": row["ripe_ref_index"]}
+                        if row.get("ripe_ref_index") is not None
+                        else {}
+                    ),
+                    **(
+                        {"unripeThresholdIndex": row["unripe_threshold_index"]}
+                        if row.get("unripe_threshold_index") is not None
+                        else {}
+                    ),
+                }
+            )
+            grouped.setdefault(key, []).append(zone)
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    for zones in grouped.values():
+        zones.sort(key=lambda z: z.x_min)
+    return grouped
 
 
 def _load_manual_boxes_supabase(client, target_date: str) -> list[dict]:
@@ -382,6 +440,9 @@ def run_cloud_pipeline(
     now = now_wita()
     resolved_date = target_date or now.strftime("%Y-%m-%d")
     resolved_session_time = session_time or now.strftime("%H:%M")
+    session_pot_zones = _load_session_pot_zones_supabase(client, resolved_date)
+    if (resolved_date, resolved_session_time) in session_pot_zones:
+        config = config.with_pot_zones(session_pot_zones[(resolved_date, resolved_session_time)])
     stamp_ddmmyyyy = (
         f"{resolved_date[8:10]}{resolved_date[5:7]}{resolved_date[0:4]}"
         if len(resolved_date) == 10
@@ -651,6 +712,8 @@ def sync_manual_boxes_supabase(
         key = (str(row["capture_date"]), str(row["session_time"]))
         manual_by_key.setdefault(key, []).append(row)
 
+    session_pot_zones = _load_session_pot_zones_supabase(client, resolved_date)
+
     all_sessions: list[SessionDetections] = []
     updated_session_ids: dict[tuple[str, str], str] = {}
     manual_count_total = 0
@@ -661,6 +724,8 @@ def sync_manual_boxes_supabase(
             s_time = str(row["session_time"])
             key = (s_date, s_time)
             updated_session_ids[key] = str(row["id"])
+            override_zones = session_pot_zones.get(key)
+            session_cfg = config.with_pot_zones(override_zones) if override_zones else config
 
             captured_at_raw = str(row["captured_at"]).replace("Z", "+00:00")
             try:
@@ -682,20 +747,20 @@ def sync_manual_boxes_supabase(
                 local_img = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}.jpg"
                 _download_image(str(row["image_url"]), local_img)
                 auto_recomputed = (
-                    enrich_detections_with_grabcut(local_img, auto_dets, config)
+                    enrich_detections_with_grabcut(local_img, auto_dets, session_cfg)
                     if auto_dets
                     else []
                 )
                 if m_rows:
                     manual_raw = _manual_rows_to_raw(m_rows)
-                    manual_enriched = enrich_detections_with_grabcut(local_img, manual_raw, config)
+                    manual_enriched = enrich_detections_with_grabcut(local_img, manual_raw, session_cfg)
                 merged_dets = [*auto_recomputed, *manual_enriched]
 
                 seg_local = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}_segmented.jpg"
                 render_grabcut_overlay(
                     image_path=local_img,
                     detections=merged_dets,
-                    config=config,
+                    config=session_cfg,
                     output_path=seg_local,
                 )
                 seg_storage = f"{s_date}/{s_time.replace(':', '')}_manual_segmented.jpg"

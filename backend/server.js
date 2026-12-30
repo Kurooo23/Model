@@ -23,7 +23,9 @@ const {
   addManualBox,
   deleteManualBox,
   getPotZones,
+  getSessionPotZones,
   savePotZones,
+  deleteSessionPotZones,
   scanCapturedSessions,
   CAPTURES_DIR,
   RESULTS_DIR,
@@ -204,13 +206,32 @@ app.delete('/analysis/manual-boxes/:id', async (req, res) => {
 });
 
 app.get('/analysis/pot-zones', (req, res) => {
-  res.json({ ok: true, potZones: getPotZones() });
+  const date = req.query.date ? resolveWitaDate(req.query.date) : null;
+  res.json({
+    ok: true,
+    date,
+    potZones: getPotZones(),
+    sessionPotZones: getSessionPotZones(date),
+  });
 });
 
 app.put('/analysis/pot-zones', async (req, res) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const date = body.date ? resolveWitaDate(body.date) : null;
-  const result = await savePotZones({ potZones: body.potZones, date });
+  const result = await savePotZones({
+    potZones: body.potZones,
+    date,
+    sessionTime: body.sessionTime,
+    scope: body.scope === 'session' ? 'session' : 'global',
+  });
+  const statusCode = result.ok ? 200 : result.status === 'invalid_input' ? 400 : 500;
+  res.status(statusCode).json(result);
+});
+
+app.delete('/analysis/pot-zones', async (req, res) => {
+  const date = req.query.date ? resolveWitaDate(req.query.date) : null;
+  const sessionTime = typeof req.query.sessionTime === 'string' ? req.query.sessionTime : '';
+  const result = await deleteSessionPotZones({ date, sessionTime });
   const statusCode = result.ok ? 200 : result.status === 'invalid_input' ? 400 : 500;
   res.status(statusCode).json(result);
 });
