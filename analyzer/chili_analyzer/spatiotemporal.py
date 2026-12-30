@@ -82,6 +82,9 @@ class RawDetection:
     l_star_avg: float | None = None
     a_star_avg: float | None = None
     b_star_avg: float | None = None
+    raw_maturity_index: float | None = None
+    pot_id: str | None = None
+    variety: str | None = None
     source: str = "auto"
     manual_id: str | None = None
 
@@ -98,6 +101,12 @@ class RawDetection:
             "bStarAvg": self.b_star_avg,
             "source": self.source,
         }
+        if self.raw_maturity_index is not None:
+            out["rawMaturityIndex"] = self.raw_maturity_index
+        if self.pot_id is not None:
+            out["potId"] = self.pot_id
+        if self.variety is not None:
+            out["variety"] = self.variety
         if self.manual_id is not None:
             out["manualId"] = self.manual_id
         return out
@@ -107,6 +116,9 @@ class RawDetection:
         raw_l = data.get("lStarAvg")
         raw_a = data.get("aStarAvg")
         raw_b = data.get("bStarAvg")
+        raw_im = data.get("rawMaturityIndex")
+        raw_pot = data.get("potId")
+        raw_var = data.get("variety")
         raw_mid = data.get("manualId")
         return cls(
             class_id=int(data["classId"]),
@@ -118,6 +130,9 @@ class RawDetection:
             l_star_avg=float(raw_l) if raw_l is not None else None,
             a_star_avg=float(raw_a) if raw_a is not None else None,
             b_star_avg=float(raw_b) if raw_b is not None else None,
+            raw_maturity_index=float(raw_im) if raw_im is not None else None,
+            pot_id=str(raw_pot) if raw_pot is not None else None,
+            variety=str(raw_var) if raw_var is not None else None,
             source=str(data.get("source") or "auto"),
             manual_id=str(raw_mid) if raw_mid is not None else None,
         )
@@ -171,6 +186,9 @@ class TrackObservation:
     l_star_avg: float | None = None
     a_star_avg: float | None = None
     b_star_avg: float | None = None
+    raw_maturity_index: float | None = None
+    pot_id: str | None = None
+    variety: str | None = None
     source: str = "auto"
     manual_id: str | None = None
 
@@ -191,6 +209,12 @@ class TrackObservation:
             "bStarAvg": self.b_star_avg,
             "source": self.source,
         }
+        if self.raw_maturity_index is not None:
+            out["rawMaturityIndex"] = self.raw_maturity_index
+        if self.pot_id is not None:
+            out["potId"] = self.pot_id
+        if self.variety is not None:
+            out["variety"] = self.variety
         if self.manual_id is not None:
             out["manualId"] = self.manual_id
         return out
@@ -261,11 +285,13 @@ class AnalysisReport:
     class_summary: list[ClassSummary]
     tracks: list[ChiliTrack]
     sessions: list[SessionDetections]
+    harvest_target_index: float = 40.0
 
     def to_dict(self) -> dict:
         return {
             "targetDate": self.target_date,
             "generatedAtEpochSec": self.generated_at_epoch_sec,
+            "harvestTargetIndex": self.harvest_target_index,
             "totalSessionsProcessed": self.total_sessions_processed,
             "totalDetectionsOnTargetDate": self.total_detections_on_target_date,
             "totalTracks": self.total_tracks,
@@ -299,6 +325,7 @@ def _to_observation(session: SessionDetections, det: RawDetection) -> TrackObser
         class_id=det.class_id,
         stage=det.class_name,
         maturity_index=det.maturity_index,
+        raw_maturity_index=det.raw_maturity_index,
         confidence=det.confidence,
         bbox=det.bbox,
         grid_zone=det.bbox.grid_zone(),
@@ -306,6 +333,8 @@ def _to_observation(session: SessionDetections, det: RawDetection) -> TrackObser
         l_star_avg=det.l_star_avg,
         a_star_avg=det.a_star_avg,
         b_star_avg=det.b_star_avg,
+        pot_id=det.pot_id,
+        variety=det.variety,
         source=det.source,
         manual_id=det.manual_id,
     )
@@ -483,4 +512,5 @@ def build_spatiotemporal_report(
         class_summary=class_summary,
         tracks=tracks,
         sessions=ordered_sessions,
+        harvest_target_index=config.harvest_target_index,
     )

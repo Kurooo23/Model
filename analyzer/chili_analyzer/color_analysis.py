@@ -31,6 +31,9 @@ class ColorAnalysisResult:
     dark_pixel_ratio: float
     is_anomaly: bool
     foreground_pixels: int
+    raw_maturity_index: float | None = None
+    pot_id: str | None = None
+    variety: str | None = None
 
 
 @dataclass(frozen=True)
@@ -194,10 +197,10 @@ def classify_maturity_stage(
     unripe_threshold_index: float = 0.0,
     harvest_target_index: float = 40.0,
 ) -> tuple[int, str]:
-    """Memetakan Indeks Kematangan Kromatik Im (Color Index, Mao dkk., 2025) ke fase cabai rawit:
-    - Mentah (Unripe/Green): Im < 0
-    - Setengah Matang (Breaker/Turning): 0 <= Im < 40
-    - Matang (Ripe/Red): Im >= 40
+    """Memetakan Indeks Kematangan Kromatik Im (skala standar 40, Mao dkk., 2025) ke fase cabai:
+    - Mentah (Hijau): Im < 0.0
+    - Setengah Matang (Breaker / Turning): 0.0 <= Im < 40.0
+    - Matang (Merah Siap Panen): Im >= 40.0
     """
     if is_anomaly:
         return 3, "Anomali"
@@ -209,34 +212,63 @@ def classify_maturity_stage(
 
 
 def compute_color_index(l_star_avg: float, a_star_avg: float, b_star_avg: float) -> float:
-    """Persamaan (2.3) Proposal TA (Mao dkk., 2025): Im = (1000 * a*_avg) / (L*_avg * b*_avg)."""
-    denom = l_star_avg * b_star_avg
-    if abs(denom) < 1e-6:
-        denom = 1e-6 if denom >= 0.0 else -1e-6
-    return round((1000.0 * a_star_avg) / denom, 2)
+    """Persamaan (2.3) Proposal TA (Mao dkk., 2025): Im = (1000 * a*_avg) / (L*_avg * b*_avg).
+
+    Penyebut dijaga tetap positif (L*_eff >= 10, b*_eff >= 5) dan Im dibatasi [-100, 100]
+    agar buah hijau tua di area bayangan (b* mendekati 0 atau sedikit negatif)
+    tidak mengalami pembalikan tanda (false Matang) maupun lonjakan ekstrem.
+    """
+    l_eff = max(float(l_star_avg), 10.0)
+    b_eff = max(float(b_star_avg), 5.0)
+    raw_im = (1000.0 * float(a_star_avg)) / (l_eff * b_eff)
+    return round(max(-100.0, min(100.0, raw_im)), 2)
+
+
+def normalize_variety_maturity_index(
+    raw_maturity_index: float,
+    ripe_ref_index: float,
+    harvest_target_index: float = 40.0,
+) -> float:
+    """Menormalisasi Im mentah suatu varietas ke skala standar harvest_target_index (default 40):
+    Im_norm = (Im_raw / ripe_ref_index) * harvest_target_index.
+    Contoh Bara (ripe_ref_index=35): Im_raw=35 -> (35/35)*40 = 40.0 (Matang).
+    Contoh Pelita (ripe_ref_index=40): Im_raw=35 -> (35/40)*40 = 35.0 (Setengah Matang).
+    """
+    if ripe_ref_index <= 1e-6 or abs(ripe_ref_index - harvest_target_index) < 1e-6:
+        return round(raw_maturity_index, 2)
+    scaled = (raw_maturity_index / ripe_ref_index) * harvest_target_index
+    return round(max(-120.0, min(120.0, scaled)), 2)
 
 
 def _evaluate_masked_lab(
     crop_bgr: np.ndarray,
     fg_mask: np.ndarray,
     config: AnalyzerConfig,
+    bbox: BoundingBox | None = None,
 ) -> ColorAnalysisResult:
     cv2 = _import_cv2()
     lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     fg_pixels = lab[fg_mask == 1]
     pixel_count = int(fg_pixels.shape[0])
 
+    pot_zone = config.resolve_pot_zone(bbox.centroid()[0]) if bbox is not None else None
+    pot_id = pot_zone.id if pot_zone is not None else None
+    variety = pot_zone.variety if pot_zone is not None else None
+
     if pixel_count == 0:
         return ColorAnalysisResult(
             stage="Mentah",
             stage_class_id=0,
             maturity_index=0.0,
+            raw_maturity_index=0.0,
             l_star_avg=0.0,
             a_star_avg=0.0,
             b_star_avg=0.0,
             dark_pixel_ratio=0.0,
             is_anomaly=False,
             foreground_pixels=0,
+            pot_id=pot_id,
+            variety=variety,
         )
 
     # Konversi skala OpenCV 8-bit LAB ke skala standar CIE L*a*b* (Persamaan 2.2)
@@ -248,16 +280,33 @@ def _evaluate_masked_lab(
     a_star_avg = float(a_star.mean())
     b_star_avg = float(b_star.mean())
 
-    dark_ratio = float(np.mean(l_star < config.anomaly_l_threshold))
+    # Cek anomali (busuk/nekrosis): piksel harus gelap (L* < ambang) SEKALIGUS kusam/tidak berwarna
+    # (Chroma C* < ambang), sehingga cabai hijau tua / merah tua sehat tidak salah dikira Anomali.
+    chroma = np.sqrt(a_star * a_star + b_star * b_star)
+    dark_mask = (l_star < config.anomaly_l_threshold) & (
+        chroma < config.anomaly_chroma_threshold
+    )
+    dark_ratio = float(np.mean(dark_mask))
     is_anomaly = dark_ratio >= config.anomaly_dark_ratio_threshold
 
-    # Persamaan (2.3): Color Index CIE L*a*b* (Mao dkk., 2025)
-    maturity_index = compute_color_index(l_star_avg, a_star_avg, b_star_avg)
+    # Persamaan (2.3): Color Index CIE L*a*b* (Mao dkk., 2025) lalu normalisasi per varietas pot ke skala 40
+    raw_maturity_index = compute_color_index(l_star_avg, a_star_avg, b_star_avg)
+    ripe_ref = pot_zone.ripe_ref_index if pot_zone is not None else config.harvest_target_index
+    unripe_thr = (
+        pot_zone.unripe_threshold_index
+        if pot_zone is not None
+        else config.unripe_threshold_index
+    )
+    maturity_index = normalize_variety_maturity_index(
+        raw_maturity_index,
+        ripe_ref_index=ripe_ref,
+        harvest_target_index=config.harvest_target_index,
+    )
 
     stage_class_id, stage = classify_maturity_stage(
         maturity_index=maturity_index,
         is_anomaly=is_anomaly,
-        unripe_threshold_index=config.unripe_threshold_index,
+        unripe_threshold_index=unripe_thr,
         harvest_target_index=config.harvest_target_index,
     )
 
@@ -265,12 +314,15 @@ def _evaluate_masked_lab(
         stage=stage,
         stage_class_id=stage_class_id,
         maturity_index=maturity_index,
+        raw_maturity_index=raw_maturity_index,
         l_star_avg=round(l_star_avg, 3),
         a_star_avg=round(a_star_avg, 3),
         b_star_avg=round(b_star_avg, 3),
         dark_pixel_ratio=round(dark_ratio, 3),
         is_anomaly=is_anomaly,
         foreground_pixels=pixel_count,
+        pot_id=pot_id,
+        variety=variety,
     )
 
 
@@ -279,7 +331,7 @@ def analyze_chili_color(
     bbox: BoundingBox,
     config: AnalyzerConfig,
 ) -> ColorAnalysisResult:
-    """Menjalankan GrabCut + Morfologi -> Cek Anomali (L*) -> CIE L*a*b* Color Index (Im)."""
+    """Menjalankan GrabCut + Morfologi -> Cek Anomali (L* & C*) -> CIE L*a*b* Color Index (Im) per pot."""
     detail = segment_chili_grabcut_detailed(
         balanced_bgr,
         bbox,
@@ -287,7 +339,7 @@ def analyze_chili_color(
         iter_count=config.grabcut_iterations,
         morph_kernel_size=config.morph_kernel_size,
     )
-    return _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config)
+    return _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config, bbox=bbox)
 
 
 def render_grabcut_debug_panel(
@@ -400,7 +452,7 @@ def render_grabcut_overlay(
             iter_count=config.grabcut_iterations,
             morph_kernel_size=config.morph_kernel_size,
         )
-        color_res = _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config)
+        color_res = _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config, bbox=det.bbox)
         stage_color = STAGE_COLORS_BGR.get(color_res.stage, (0, 255, 0))
 
         cx1, cy1, cx2, cy2 = detail.crop_box_px
@@ -480,7 +532,7 @@ def enrich_detections_with_grabcut(
             iter_count=config.grabcut_iterations,
             morph_kernel_size=config.morph_kernel_size,
         )
-        color = _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config)
+        color = _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config, bbox=det.bbox)
         if debug_dir is not None:
             render_grabcut_debug_panel(
                 detail=detail,
@@ -492,12 +544,15 @@ def enrich_detections_with_grabcut(
                 class_id=color.stage_class_id,
                 class_name=color.stage,
                 maturity_index=color.maturity_index,
+                raw_maturity_index=color.raw_maturity_index,
                 confidence=det.confidence,
                 bbox=det.bbox,
                 is_anomaly=color.is_anomaly,
                 l_star_avg=color.l_star_avg,
                 a_star_avg=color.a_star_avg,
                 b_star_avg=color.b_star_avg,
+                pot_id=color.pot_id,
+                variety=color.variety,
                 source=det.source,
                 manual_id=det.manual_id,
             )

@@ -353,8 +353,14 @@ def _cmd_recompute_local(
 
     for frame in frames:
         prev = existing_by_path.get(frame.relative_path)
-        auto_dets = [d for d in (prev.detections if prev else []) if d.source != "manual"]
+        prev_auto_dets = [d for d in (prev.detections if prev else []) if d.source != "manual"]
         manual_raw = _match_manual_entries_for_frame(frame, manual_entries)
+        # Hitung ulang GrabCut + normalisasi varietas pot pada sesi tanggal target
+        # agar perubahan varietas Pot A/B/C (Bara / Pelita / Juwita) langsung berlaku ke semua buah
+        if frame.date == target_date and prev_auto_dets and frame.path.exists():
+            auto_dets = enrich_detections_with_grabcut(frame.path, prev_auto_dets, config)
+        else:
+            auto_dets = prev_auto_dets
         manual_enriched = (
             enrich_detections_with_grabcut(frame.path, manual_raw, config)
             if manual_raw

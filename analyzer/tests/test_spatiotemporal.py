@@ -11,9 +11,10 @@ from chili_analyzer.color_analysis import (
     auto_white_balance,
     classify_maturity_stage,
     compute_color_index,
+    normalize_variety_maturity_index,
     render_grabcut_overlay,
 )
-from chili_analyzer.config import AnalyzerConfig, ClassSpec
+from chili_analyzer.config import AnalyzerConfig, ClassSpec, PotZone
 from chili_analyzer.inference import RtDetrEngine, parse_rtdetr_outputs
 from chili_analyzer.spatiotemporal import (
     BoundingBox,
@@ -62,6 +63,7 @@ def test_tracks_same_chili_and_estimates_ripening_rate_toward_color_index_40():
     ]
 
     report = build_spatiotemporal_report(sessions, "2026-11-16", cfg, day1_epoch + 86400)
+    assert report.harvest_target_index == 40.0
     assert report.total_tracks == 1
     track = report.tracks[0]
     assert track.track_id == "CHILI-001"
@@ -74,7 +76,7 @@ def test_tracks_same_chili_and_estimates_ripening_rate_toward_color_index_40():
     assert report.total_detections_on_target_date == 1
 
 
-def test_color_index_formula_and_stage_thresholds_match_mao_2025():
+def test_color_index_formula_and_per_pot_bara_vs_pelita_normalization():
     # Persamaan (2.3): Im = (1000 * a*_avg) / (L*_avg * b*_avg)
     assert compute_color_index(50.0, -20.0, 25.0) == -16.0
     assert classify_maturity_stage(-16.0, is_anomaly=False) == (0, "Mentah")
@@ -85,8 +87,70 @@ def test_color_index_formula_and_stage_thresholds_match_mao_2025():
     assert compute_color_index(40.0, 64.0, 40.0) == 40.0
     assert classify_maturity_stage(40.0, is_anomaly=False) == (2, "Matang")
 
-    # Guard penyebut nol tidak memicu ZeroDivisionError
+    # Normalisasi varietas ke skala 40:
+    # Pot Bara (ripe_ref=35): Im_raw = 35 -> (35 / 35) * 40 = 40.0 (Matang)
+    bara_norm = normalize_variety_maturity_index(35.0, ripe_ref_index=35.0, harvest_target_index=40.0)
+    assert bara_norm == 40.0
+    assert classify_maturity_stage(bara_norm, is_anomaly=False) == (2, "Matang")
+
+    # Pot Pelita (ripe_ref=40): Im_raw = 35 -> (35 / 40) * 40 = 35.0 (Setengah Matang)
+    pelita_norm = normalize_variety_maturity_index(35.0, ripe_ref_index=40.0, harvest_target_index=40.0)
+    assert pelita_norm == 35.0
+    assert classify_maturity_stage(pelita_norm, is_anomaly=False) == (1, "Setengah Matang")
+
+    # Guard penyebut negatif/nol: cabai hijau di bayangan (a* < 0, b* < 0) tetap negatif (tidak flip ke Matang)
+    assert compute_color_index(32.0, -6.0, -3.5) < 0.0
+    assert compute_color_index(65.0, 27.0, -1.4) >= 40.0
     assert isinstance(compute_color_index(0.0, 10.0, 0.0), float)
+
+
+def test_pot_zone_assigns_bara_and_pelita_differently_on_same_color():
+    cfg = AnalyzerConfig(
+        pot_zones=[
+            PotZone(id="Pot A", variety="bara", x_min=0.0, x_max=0.36, ripe_ref_index=35.0),
+            PotZone(id="Pot B", variety="bara", x_min=0.36, x_max=0.69, ripe_ref_index=35.0),
+            PotZone(id="Pot C", variety="pelita", x_min=0.69, x_max=1.0, ripe_ref_index=40.0),
+        ]
+    )
+    # Citra sintetis dengan 2 cabai warna identik (merah cerah: Im_raw ~ 36) di Pot A (Bara) & Pot C (Pelita)
+    img = np.full((200, 300, 3), (145, 145, 145), dtype=np.uint8)
+    # Cabai di Pot A (kiri, cx ~ 0.18) dan Pot C (kanan, cx ~ 0.82)
+    cv2.ellipse(img, (54, 100), (14, 36), 0, 0, 360, (35, 36, 185), -1)
+    cv2.ellipse(img, (246, 100), (14, 36), 0, 0, 360, (35, 36, 185), -1)
+
+    res_bara = analyze_chili_color(img, BoundingBox(0.11, 0.28, 0.25, 0.72), cfg)
+    res_pelita = analyze_chili_color(img, BoundingBox(0.75, 0.28, 0.89, 0.72), cfg)
+
+    assert res_bara.pot_id == "Pot A" and res_bara.variety == "bara"
+    assert res_pelita.pot_id == "Pot C" and res_pelita.variety == "pelita"
+    assert res_bara.raw_maturity_index is not None and res_pelita.raw_maturity_index is not None
+    assert abs(res_bara.raw_maturity_index - res_pelita.raw_maturity_index) < 1.0
+    # Pot Bara diskalakan (40/35) sehingga Im_norm > Im_norm Pelita
+    assert res_bara.maturity_index > res_pelita.maturity_index
+    assert res_bara.stage == "Matang"
+    assert res_pelita.stage == "Setengah Matang"
+
+
+def test_juwita_variety_preset_handles_yellowish_white_unripe_and_bright_red_ripe():
+    juwita_pot = PotZone.from_dict({"id": "Pot C", "variety": "juwita", "xMin": 0.69, "xMax": 1.0})
+    assert juwita_pot.ripe_ref_index == 32.0
+    assert juwita_pot.unripe_threshold_index == 4.0
+
+    cfg = AnalyzerConfig(pot_zones=[juwita_pot])
+    # Juwita muda (putih kekuningan, Im_norm < 4.0) -> tetap Mentah (bukan false Setengah Matang)
+    img_young = np.full((200, 300, 3), (35, 130, 40), dtype=np.uint8)
+    cv2.ellipse(img_young, (246, 100), (14, 36), 0, 0, 360, (130, 210, 215), -1)
+    res_young = analyze_chili_color(img_young, BoundingBox(0.75, 0.28, 0.89, 0.72), cfg)
+    assert res_young.variety == "juwita"
+    assert res_young.stage == "Mentah"
+
+    # Juwita matang (merah cerah menyala, Im_raw >= 32 -> Im_norm >= 40) -> Matang
+    img_ripe = np.full((200, 300, 3), (35, 130, 40), dtype=np.uint8)
+    cv2.ellipse(img_ripe, (246, 100), (14, 36), 0, 0, 360, (32, 32, 190), -1)
+    res_ripe = analyze_chili_color(img_ripe, BoundingBox(0.75, 0.28, 0.89, 0.72), cfg)
+    assert res_ripe.variety == "juwita"
+    assert res_ripe.maturity_index >= 40.0
+    assert res_ripe.stage == "Matang"
 
 
 def test_excludes_anomaly_chili_from_harvest_projection():
@@ -147,6 +211,21 @@ def test_grabcut_classifies_green_unripe_chili_as_mentah():
     assert res.is_anomaly is False
     assert res.foreground_pixels > 0
     assert res.maturity_index < 0.0
+    assert res.stage == "Mentah"
+
+
+def test_grabcut_classifies_dark_green_bara_chili_as_mentah_not_anomaly():
+    cfg = AnalyzerConfig()
+    # Cabai rawit Bara hijau tua pekat di area agak teduh (L* rendah, tapi chroma hijau C* tinggi)
+    img = np.full((200, 200, 3), (150, 150, 150), dtype=np.uint8)
+    cv2.ellipse(img, (100, 100), (18, 42), 0, 0, 360, (22, 58, 22), -1)
+
+    bbox = BoundingBox(x1=0.38, y1=0.26, x2=0.62, y2=0.74)
+    res = analyze_chili_color(img, bbox, cfg)
+
+    assert res.is_anomaly is False
+    assert res.foreground_pixels > 0
+    assert res.maturity_index < -5.0
     assert res.stage == "Mentah"
 
 
@@ -390,3 +469,112 @@ def test_recompute_local_enriches_manual_box_and_preserves_auto_detections(tmp_p
     after_delete = json.loads((output_dir / "2026-12-28.json").read_text(encoding="utf-8"))
     assert after_delete["totalTracks"] == 1
     assert after_delete["tracks"][0]["observations"][0]["source"] == "auto"
+
+
+def test_recompute_local_recalculates_auto_detections_when_pot_variety_changes(tmp_path):
+    captures_dir = tmp_path / "captures"
+    day_dir = captures_dir / "2026-12-29"
+    day_dir.mkdir(parents=True)
+    output_dir = tmp_path / "results"
+    output_dir.mkdir()
+
+    # Cabai merah di Pot A (kiri, cx ~ 0.18) dengan Im_raw ~ 36 (Matang untuk Bara/Juwita, Setengah Matang untuk Pelita)
+    img_path = day_dir / "29122026_080000_foto.jpg"
+    img = np.full((200, 300, 3), (145, 145, 145), dtype=np.uint8)
+    cv2.ellipse(img, (54, 100), (14, 36), 0, 0, 360, (35, 36, 185), -1)
+    cv2.imwrite(str(img_path), img)
+
+    existing_report = {
+        "targetDate": "2026-12-29",
+        "sessions": [
+            {
+                "date": "2026-12-29",
+                "sessionTime": "08:00",
+                "timestampEpochSec": parse_wita_epoch("2026-12-29", "080000"),
+                "imagePath": "2026-12-29/29122026_080000_foto.jpg",
+                "detections": [
+                    {
+                        "classId": 0,
+                        "className": "cabai",
+                        "maturityIndex": 0.0,
+                        "confidence": 0.92,
+                        "bbox": {"x1": 0.11, "y1": 0.28, "x2": 0.25, "y2": 0.72},
+                        "isAnomaly": False,
+                        "source": "auto",
+                    }
+                ],
+            }
+        ],
+    }
+    (output_dir / "2026-12-29.json").write_text(json.dumps(existing_report), encoding="utf-8")
+
+    cfg_path = tmp_path / "config.json"
+
+    # 1) Tandai Pot A sebagai Pelita -> Setengah Matang
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "potZones": [
+                    {"id": "Pot A", "variety": "pelita", "xMin": 0.0, "xMax": 0.36},
+                    {"id": "Pot B", "variety": "bara", "xMin": 0.36, "xMax": 0.69},
+                    {"id": "Pot C", "variety": "juwita", "xMin": 0.69, "xMax": 1.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli_main(
+            [
+                "recompute-local",
+                "--config",
+                str(cfg_path),
+                "--captures-dir",
+                str(captures_dir),
+                "--output-dir",
+                str(output_dir),
+                "--date",
+                "2026-12-29",
+            ]
+        )
+        == 0
+    )
+    rep_pelita = json.loads((output_dir / "2026-12-29.json").read_text(encoding="utf-8"))
+    obs_pelita = rep_pelita["tracks"][0]["observations"][0]
+    assert obs_pelita["variety"] == "pelita"
+    assert obs_pelita["stage"] == "Setengah Matang"
+
+    # 2) Ubah Pot A menjadi Bara -> otomatis dihitung ulang menjadi Matang
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "potZones": [
+                    {"id": "Pot A", "variety": "bara", "xMin": 0.0, "xMax": 0.36},
+                    {"id": "Pot B", "variety": "pelita", "xMin": 0.36, "xMax": 0.69},
+                    {"id": "Pot C", "variety": "juwita", "xMin": 0.69, "xMax": 1.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli_main(
+            [
+                "recompute-local",
+                "--config",
+                str(cfg_path),
+                "--captures-dir",
+                str(captures_dir),
+                "--output-dir",
+                str(output_dir),
+                "--date",
+                "2026-12-29",
+            ]
+        )
+        == 0
+    )
+    rep_bara = json.loads((output_dir / "2026-12-29.json").read_text(encoding="utf-8"))
+    obs_bara = rep_bara["tracks"][0]["observations"][0]
+    assert obs_bara["variety"] == "bara"
+    assert obs_bara["stage"] == "Matang"
+    assert obs_bara["maturityIndex"] > obs_pelita["maturityIndex"]

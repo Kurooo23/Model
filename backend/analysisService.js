@@ -12,6 +12,18 @@ const CAPTURES_DIR = path.join(__dirname, 'captures');
 const RESULTS_DIR = path.join(__dirname, 'results');
 const MANUAL_BOXES_FILE = path.join(RESULTS_DIR, 'manual_boxes.json');
 
+const VARIETY_PRESETS = {
+  bara: { ripeRefIndex: 35.0, unripeThresholdIndex: 0.0 },
+  pelita: { ripeRefIndex: 40.0, unripeThresholdIndex: 0.0 },
+  juwita: { ripeRefIndex: 32.0, unripeThresholdIndex: 4.0 },
+};
+
+const DEFAULT_POT_ZONES = [
+  { id: 'Pot A', variety: 'bara', xMin: 0.0, xMax: 0.36, ...VARIETY_PRESETS.bara },
+  { id: 'Pot B', variety: 'bara', xMin: 0.36, xMax: 0.69, ...VARIETY_PRESETS.bara },
+  { id: 'Pot C', variety: 'pelita', xMin: 0.69, xMax: 1.0, ...VARIETY_PRESETS.pelita },
+];
+
 let cachedVerifiedPython = null;
 
 function findPythonExecutable() {
@@ -194,6 +206,7 @@ function getAnalysis({ date, session = 'all' }) {
   }
 
   const manualBoxes = getManualBoxes(date);
+  const potZones = getPotZones();
 
   return {
     status,
@@ -206,8 +219,95 @@ function getAnalysis({ date, session = 'all' }) {
     modelPath,
     capturedSessions,
     manualBoxes,
+    potZones,
     report,
     message,
+  };
+}
+
+function normalizePotZones(rawZones) {
+  if (!Array.isArray(rawZones) || rawZones.length === 0) return null;
+  const normalized = [];
+  for (let i = 0; i < rawZones.length; i += 1) {
+    const z = rawZones[i];
+    if (!z || typeof z !== 'object') return null;
+    const id = String(z.id || `Pot ${String.fromCharCode(65 + i)}`).trim();
+    const rawVar = String(z.variety || 'pelita').trim().toLowerCase();
+    const variety = VARIETY_PRESETS[rawVar] ? rawVar : 'pelita';
+    const preset = VARIETY_PRESETS[variety];
+    const xMin = Number(z.xMin);
+    const xMax = Number(z.xMax);
+    if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin) return null;
+    const ripeRefIndex =
+      z.ripeRefIndex !== undefined && Number.isFinite(Number(z.ripeRefIndex))
+        ? Number(z.ripeRefIndex)
+        : preset.ripeRefIndex;
+    const unripeThresholdIndex =
+      z.unripeThresholdIndex !== undefined && Number.isFinite(Number(z.unripeThresholdIndex))
+        ? Number(z.unripeThresholdIndex)
+        : preset.unripeThresholdIndex;
+    normalized.push({
+      id,
+      variety,
+      xMin: Number(Math.max(0, Math.min(1, xMin)).toFixed(4)),
+      xMax: Number(Math.max(0, Math.min(1, xMax)).toFixed(4)),
+      ripeRefIndex,
+      unripeThresholdIndex,
+    });
+  }
+  return normalized.sort((a, b) => a.xMin - b.xMin);
+}
+
+function getPotZones() {
+  const cfgPath = getConfigPath();
+  if (cfgPath && fs.existsSync(cfgPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const zones = normalizePotZones(parsed.potZones);
+      if (zones) return zones;
+    } catch {
+      // fallback default
+    }
+  }
+  return DEFAULT_POT_ZONES.map((z) => ({ ...z }));
+}
+
+async function savePotZones({ potZones, date }) {
+  const normalized = normalizePotZones(potZones);
+  if (!normalized) {
+    return {
+      ok: false,
+      status: 'invalid_input',
+      message: 'Konfigurasi potZones tidak valid (pastikan xMin < xMax dan varietas bara/pelita/juwita).',
+    };
+  }
+
+  const targetCfgPath = path.join(ANALYZER_DIR, 'config.json');
+  const sourceCfgPath = getConfigPath();
+  let configData = {};
+  if (sourceCfgPath && fs.existsSync(sourceCfgPath)) {
+    try {
+      configData = JSON.parse(fs.readFileSync(sourceCfgPath, 'utf8'));
+    } catch {
+      configData = {};
+    }
+  }
+
+  configData.potZones = normalized;
+  fs.writeFileSync(targetCfgPath, JSON.stringify(configData, null, 2) + '\n', 'utf8');
+
+  if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    const recomputed = await recomputeLocalAnalysis(date);
+    return {
+      ...recomputed,
+      potZones: normalized,
+    };
+  }
+
+  return {
+    ok: true,
+    recomputed: false,
+    potZones: normalized,
   };
 }
 
@@ -440,6 +540,8 @@ module.exports = {
   getManualBoxes,
   addManualBox,
   deleteManualBox,
+  getPotZones,
+  savePotZones,
   scanCapturedSessions,
   CAPTURES_DIR,
   RESULTS_DIR,

@@ -21,6 +21,53 @@ class ClassSpec:
         )
 
 
+VARIETY_PROFILES: dict[str, dict[str, float]] = {
+    # Cabai Rawit Bara: hijau tua -> hijau kecokelatan/oranye -> merah tua mengkilap (Im_raw >= 35 -> skala 40)
+    "bara": {"ripe_ref_index": 35.0, "unripe_threshold_index": 0.0},
+    # Cabai Rawit Pelita F1: hijau gelap -> kemerahan/oranye -> merah menyala (skala standar 40)
+    "pelita": {"ripe_ref_index": 40.0, "unripe_threshold_index": 0.0},
+    # Cabai Rawit Juwita 25 F1 (tipe rawit putih): putih kekuningan (Im_norm < 4) -> oranye -> merah cerah (Im_raw >= 32 -> skala 40)
+    "juwita": {"ripe_ref_index": 32.0, "unripe_threshold_index": 4.0},
+}
+
+
+@dataclass
+class PotZone:
+    id: str
+    variety: str
+    x_min: float
+    x_max: float
+    ripe_ref_index: float
+    unripe_threshold_index: float = 0.0
+
+    @classmethod
+    def from_dict(cls, data: dict) -> PotZone:
+        variety = str(data.get("variety", "pelita")).strip().lower()
+        preset = VARIETY_PROFILES.get(
+            variety, {"ripe_ref_index": 40.0, "unripe_threshold_index": 0.0}
+        )
+        return cls(
+            id=str(data["id"]),
+            variety=variety,
+            x_min=float(data.get("xMin", 0.0)),
+            x_max=float(data.get("xMax", 1.0)),
+            ripe_ref_index=float(data.get("ripeRefIndex", preset["ripe_ref_index"])),
+            unripe_threshold_index=float(
+                data.get("unripeThresholdIndex", preset["unripe_threshold_index"])
+            ),
+        )
+
+
+def _default_pot_zones() -> list[PotZone]:
+    # 3 pot berjajar (kiri -> tengah -> kanan): 2 pot Bara + 1 pot Pelita
+    # (bisa diganti ke "juwita" di config.json — preset ripeRefIndex & unripeThresholdIndex otomatis menyesuaikan)
+    return [
+        PotZone(id="Pot A", variety="bara", x_min=0.0, x_max=0.36, ripe_ref_index=35.0, unripe_threshold_index=0.0),
+        PotZone(id="Pot B", variety="bara", x_min=0.36, x_max=0.69, ripe_ref_index=35.0, unripe_threshold_index=0.0),
+        PotZone(id="Pot C", variety="pelita", x_min=0.69, x_max=1.0, ripe_ref_index=40.0, unripe_threshold_index=0.0),
+    ]
+
+
 def _default_classes() -> list[ClassSpec]:
     # Sesuai Proposal TA (Tabel 3.6 & Subbab 3.3.2): 1 kelas deteksi tunggal 'cabai'
     return [
@@ -56,14 +103,21 @@ class AnalyzerConfig:
     # Polygon ROI ternormalisasi [[x1, y1], [x2, y2], ...]; kosong = seluruh frame
     roi_polygon: list[tuple[float, float]] = field(default_factory=list)
     # Parameter GrabCut (K=5) + Morfologi + CIE L*a*b* Color Index (Mao dkk., 2025; Pers. 2.2-2.5)
+    # Ambang target global tetap 40.0 sesuai Proposal TA.
+    # Masing-masing pot pada pot_zones menormalisasi Im_raw ke skala standar 40:
+    #   Im_norm = (Im_raw / pot.ripe_ref_index) * harvest_target_index
+    # Contoh: Pot Bara (ripe_ref_index=35) -> Im_raw=35 menjadi (35/35)*40 = 40 (Matang);
+    #         Pot Pelita (ripe_ref_index=40) -> Im_raw=40 menjadi (40/40)*40 = 40 (Matang).
     enable_grabcut_color: bool = True
     grabcut_margin_ratio: float = 0.15
     grabcut_iterations: int = 5
     morph_kernel_size: int = 3
     unripe_threshold_index: float = 0.0
     harvest_target_index: float = 40.0
-    anomaly_l_threshold: float = 25.0
-    anomaly_dark_ratio_threshold: float = 0.35
+    anomaly_l_threshold: float = 18.0
+    anomaly_chroma_threshold: float = 8.0
+    anomaly_dark_ratio_threshold: float = 0.45
+    pot_zones: list[PotZone] = field(default_factory=_default_pot_zones)
     classes: list[ClassSpec] = field(default_factory=_default_classes)
 
     @classmethod
@@ -86,6 +140,12 @@ class AnalyzerConfig:
             if isinstance(classes_raw, list)
             else _default_classes()
         )
+        pot_zones_raw = data.get("potZones")
+        pot_zones = (
+            [PotZone.from_dict(item) for item in pot_zones_raw]
+            if isinstance(pot_zones_raw, list)
+            else _default_pot_zones()
+        )
         return cls(
             model_path=str(data.get("modelPath", "models/best.onnx")),
             capture_width=int(data.get("captureWidth", 0)),
@@ -104,12 +164,22 @@ class AnalyzerConfig:
             morph_kernel_size=int(data.get("morphKernelSize", 3)),
             unripe_threshold_index=float(data.get("unripeThresholdIndex", 0.0)),
             harvest_target_index=float(data.get("harvestTargetIndex", 40.0)),
-            anomaly_l_threshold=float(data.get("anomalyLThreshold", 25.0)),
+            anomaly_l_threshold=float(data.get("anomalyLThreshold", 18.0)),
+            anomaly_chroma_threshold=float(data.get("anomalyChromaThreshold", 8.0)),
             anomaly_dark_ratio_threshold=float(
-                data.get("anomalyDarkRatioThreshold", 0.35)
+                data.get("anomalyDarkRatioThreshold", 0.45)
             ),
+            pot_zones=pot_zones,
             classes=classes,
         )
+
+    def resolve_pot_zone(self, cx: float) -> PotZone | None:
+        """Menentukan zona pot berdasarkan koordinat centroid X ternormalisasi (0..1)."""
+        for idx, zone in enumerate(self.pot_zones):
+            is_last = idx == len(self.pot_zones) - 1
+            if zone.x_min <= cx < zone.x_max or (is_last and zone.x_min <= cx <= zone.x_max):
+                return zone
+        return None
 
     def effective_threads(self) -> int:
         if self.threads > 0:

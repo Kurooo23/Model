@@ -22,6 +22,8 @@ const {
   getManualBoxes,
   addManualBox,
   deleteManualBox,
+  getPotZones,
+  savePotZones,
   scanCapturedSessions,
   CAPTURES_DIR,
   RESULTS_DIR,
@@ -198,6 +200,18 @@ app.delete('/analysis/manual-boxes/:id', async (req, res) => {
       : result.status === 'invalid_input'
         ? 400
         : 500;
+  res.status(statusCode).json(result);
+});
+
+app.get('/analysis/pot-zones', (req, res) => {
+  res.json({ ok: true, potZones: getPotZones() });
+});
+
+app.put('/analysis/pot-zones', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const date = body.date ? resolveWitaDate(body.date) : null;
+  const result = await savePotZones({ potZones: body.potZones, date });
+  const statusCode = result.ok ? 200 : result.status === 'invalid_input' ? 400 : 500;
   res.status(statusCode).json(result);
 });
 

@@ -1,12 +1,15 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { buildApiUrl } from '@/config/api'
 import {
+  DEFAULT_POT_ZONES,
+  VARIETY_PRESETS,
   addSupabaseManualBox,
   deleteSupabaseManualBox,
   fetchSupabaseAnalysis,
   isSupabaseEnabled,
+  saveSupabasePotZones,
   subscribeSupabaseAnalysis,
 } from '@/config/supabase'
 import { getWitaDateString } from '@/config/wita'
@@ -39,8 +42,124 @@ const tabs = [
 ]
 
 const report = computed(() => analysisPayload.value?.report ?? null)
+const harvestTargetIndex = computed(() =>
+  typeof report.value?.harvestTargetIndex === 'number' ? report.value.harvestTargetIndex : 40,
+)
 const capturedSessions = computed(() => analysisPayload.value?.capturedSessions ?? [])
 const manualBoxes = computed(() => analysisPayload.value?.manualBoxes ?? [])
+
+// Penanda varietas tiap pot (Bara / Pelita / Juwita) yang bisa diatur langsung dari web
+const varietyOptions = [
+  { value: 'bara', label: 'Bara (ref 35 → 40)' },
+  { value: 'pelita', label: 'Pelita (ref 40 → 40)' },
+  { value: 'juwita', label: 'Juwita (ref 32 → 40)' },
+]
+const editablePotZones = ref(DEFAULT_POT_ZONES.map((z) => ({ ...z })))
+const showPotZonesOverlay = ref(true)
+const isSavingPotZones = ref(false)
+const potZonesDirty = ref(false)
+
+watch(
+  () => analysisPayload.value?.potZones,
+  (incoming) => {
+    if (Array.isArray(incoming) && incoming.length > 0 && !potZonesDirty.value) {
+      editablePotZones.value = incoming.map((z) => ({ ...z }))
+    }
+  },
+  { immediate: true },
+)
+
+function handlePotVarietyChange(index, newVariety) {
+  const preset = VARIETY_PRESETS[newVariety] || VARIETY_PRESETS.pelita
+  editablePotZones.value = editablePotZones.value.map((z, idx) =>
+    idx === index
+      ? {
+          ...z,
+          variety: newVariety,
+          ripeRefIndex: preset.ripeRefIndex,
+          unripeThresholdIndex: preset.unripeThresholdIndex,
+        }
+      : z,
+  )
+  potZonesDirty.value = true
+}
+
+function formatVarietyName(variety) {
+  const v = String(variety || '').toLowerCase()
+  return VARIETY_PRESETS[v]?.label || (v ? v.charAt(0).toUpperCase() + v.slice(1) : '-')
+}
+
+async function savePotZonesConfig() {
+  if (isSavingPotZones.value) return
+  isSavingPotZones.value = true
+  manualBoxFeedback.value = {
+    tone: 'info',
+    message: isSupabaseEnabled
+      ? 'Menyimpan penanda varietas pot ke Supabase...'
+      : 'Menyimpan varietas pot & menghitung ulang kematangan semua buah...',
+  }
+
+  try {
+    const payloadZones = editablePotZones.value.map((z) => {
+      const preset = VARIETY_PRESETS[z.variety] || VARIETY_PRESETS.pelita
+      return {
+        id: z.id,
+        variety: z.variety,
+        xMin: z.xMin,
+        xMax: z.xMax,
+        ripeRefIndex: preset.ripeRefIndex,
+        unripeThresholdIndex: preset.unripeThresholdIndex,
+      }
+    })
+
+    if (isSupabaseEnabled) {
+      await saveSupabasePotZones(payloadZones)
+      potZonesDirty.value = false
+      await fetchAnalysisData()
+      manualBoxFeedback.value = {
+        tone: 'ok',
+        message:
+          'Varietas pot tersimpan di Supabase. Jalankan `sync-manual` (atau sesi cloud berikutnya) untuk menghitung ulang kematangan sesuai varietas baru.',
+      }
+      return
+    }
+
+    const response = await fetch(buildApiUrl('/analysis/pot-zones'), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        potZones: payloadZones,
+        date: selectedDate.value,
+      }),
+    })
+    const payload = await response.json()
+    if (!response.ok || !payload.ok) {
+      manualBoxFeedback.value = {
+        tone: 'error',
+        message: payload.message || 'Gagal menyimpan varietas pot ke backend.',
+      }
+      return
+    }
+    potZonesDirty.value = false
+    await fetchAnalysisData()
+    manualBoxFeedback.value = {
+      tone: 'ok',
+      message: payload.recomputed
+        ? 'Varietas pot tersimpan dan seluruh buah pada tanggal ini sudah dihitung ulang.'
+        : 'Varietas pot berhasil disimpan di analyzer/config.json.',
+    }
+  } catch (err) {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message:
+        err instanceof Error
+          ? `Gagal menyimpan varietas pot: ${err.message}`
+          : 'Gagal menyimpan varietas pot.',
+    }
+  } finally {
+    isSavingPotZones.value = false
+  }
+}
 
 // Mode tampilan gambar: 'segmented' (overlay kontur GrabCut) atau 'original' (foto asli)
 const imageViewMode = ref('segmented')
@@ -143,6 +262,9 @@ const overlayBoxes = computed(() => {
         trackId: track.trackId,
         stage: obs.stage || track.currentStage,
         maturityIndex: obs.maturityIndex ?? track.currentMaturityIndex,
+        rawMaturityIndex: obs.rawMaturityIndex ?? null,
+        potId: obs.potId || null,
+        variety: obs.variety || null,
         isAnomaly: Boolean(obs.isAnomaly || track.isAnomaly),
         ratePerDay: track.ratePerDay,
         estimatedDaysToRipe: track.estimatedDaysToRipe,
@@ -494,7 +616,7 @@ const summaryCards = computed(() => {
             typeof r.averageRatePerDay === 'number'
               ? `${r.averageRatePerDay.toFixed(2)} indeks / hari`
               : 'Belum cukup pengamatan (>= 2 sesi)',
-          note: 'Dihitung dari laju perubahan Indeks Kematangan Kromatik Im (Color Index CIE L*a*b*, Mao dkk., 2025) menuju ambang panen optimum Im ≥ 40.',
+          note: `Dihitung dari laju perubahan Indeks Kematangan Kromatik Im (Color Index CIE L*a*b*, Mao dkk., 2025) ternormalisasi per varietas pot (Bara / Pelita / Juwita) menuju ambang panen optimum Im ≥ ${harvestTargetIndex.value}.`,
         },
         {
           name: 'Total Track Dievaluasi',
@@ -824,6 +946,14 @@ onBeforeUnmount(() => {
             </button>
             <button
               type="button"
+              class="toggle-pill"
+              :class="{ 'toggle-pill--active': showPotZonesOverlay }"
+              @click="showPotZonesOverlay = !showPotZonesOverlay"
+            >
+              {{ showPotZonesOverlay ? 'Sembunyikan Zona Pot' : 'Tampilkan Zona Pot' }}
+            </button>
+            <button
+              type="button"
               class="toggle-pill toggle-pill--manual"
               :class="{ 'toggle-pill--active': isDrawingMode }"
               :disabled="isSavingManualBox"
@@ -832,6 +962,41 @@ onBeforeUnmount(() => {
               {{ isDrawingMode ? 'Selesai Menggambar' : '+ Tambah Kotak Manual' }}
             </button>
           </div>
+        </div>
+
+        <div class="pot-zones-bar" aria-label="Pengaturan varietas tiap pot">
+          <div class="pot-zones-bar__items">
+            <label
+              v-for="(zone, idx) in editablePotZones"
+              :key="zone.id"
+              class="pot-zone-item"
+            >
+              <span class="pot-zone-item__head">
+                <strong>{{ zone.id }}</strong>
+                <span class="pot-zone-item__range mono">
+                  {{ Math.round(zone.xMin * 100) }}%–{{ Math.round(zone.xMax * 100) }}%
+                </span>
+              </span>
+              <select
+                :value="zone.variety"
+                class="pot-zone-item__select"
+                :disabled="isSavingPotZones"
+                @change="handlePotVarietyChange(idx, $event.target.value)"
+              >
+                <option v-for="opt in varietyOptions" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </label>
+          </div>
+          <button
+            type="button"
+            class="btn btn--primary pot-zones-bar__save"
+            :disabled="isSavingPotZones || !potZonesDirty"
+            @click="savePotZonesConfig"
+          >
+            {{ isSavingPotZones ? 'Menyimpan...' : 'Simpan & Hitung Ulang' }}
+          </button>
         </div>
 
         <p
@@ -860,12 +1025,25 @@ onBeforeUnmount(() => {
             draggable="false"
           />
           <svg
-            v-if="overlayBoxes.length || draftRect"
+            v-if="overlayBoxes.length || draftRect || showPotZonesOverlay"
             class="visual-stage__svg"
             viewBox="0 0 1000 1000"
             preserveAspectRatio="none"
             aria-label="Lapisan kotak deteksi buah cabai interaktif"
           >
+            <g v-if="showPotZonesOverlay" class="visual-stage__zones" aria-hidden="true">
+              <line
+                v-for="zone in editablePotZones.slice(1)"
+                :key="`div-${zone.id}`"
+                :x1="zone.xMin * 1000"
+                y1="0"
+                :x2="zone.xMin * 1000"
+                y2="1000"
+                stroke="rgba(255, 255, 255, 0.55)"
+                stroke-width="2"
+                stroke-dasharray="10 8"
+              />
+            </g>
             <rect
               v-for="item in overlayBoxes"
               :key="item.key"
@@ -896,10 +1074,35 @@ onBeforeUnmount(() => {
             />
           </svg>
 
+          <div v-if="showPotZonesOverlay" class="pot-zone-badges" aria-hidden="true">
+            <span
+              v-for="zone in editablePotZones"
+              :key="`badge-${zone.id}`"
+              class="pot-zone-badge"
+              :style="{
+                left: `${zone.xMin * 100}%`,
+                width: `${(zone.xMax - zone.xMin) * 100}%`,
+              }"
+            >
+              <span class="pot-zone-badge__pill">
+                {{ zone.id }} · {{ formatVarietyName(zone.variety) }}
+              </span>
+            </span>
+          </div>
+
           <div v-if="hoveredTrack && !isDrawingMode" class="visual-tooltip" role="status">
             <p class="visual-tooltip__id mono">
               {{ hoveredTrack.trackId }}
               <span v-if="hoveredTrack.isManual" class="visual-tooltip__badge">Manual</span>
+            </p>
+            <p v-if="hoveredTrack.potId" class="visual-tooltip__row">
+              <span>Pot / Varietas:</span>
+              <strong>
+                {{ hoveredTrack.potId }}
+                <template v-if="hoveredTrack.variety">
+                  ({{ hoveredTrack.variety.charAt(0).toUpperCase() + hoveredTrack.variety.slice(1) }})
+                </template>
+              </strong>
             </p>
             <p class="visual-tooltip__row">
               <span>Fase:</span> <strong>{{ hoveredTrack.stage }}</strong>
@@ -912,7 +1115,7 @@ onBeforeUnmount(() => {
               v-if="!hoveredTrack.isAnomaly && !hoveredTrack.pendingSync"
               class="visual-tooltip__row tabular"
             >
-              <span>Estimasi Panen (Iₘ ≥ 40):</span>
+              <span>Estimasi Panen (Iₘ ≥ {{ harvestTargetIndex }}):</span>
               <strong>
                 {{
                   typeof hoveredTrack.estimatedDaysToRipe === 'number'
@@ -1415,6 +1618,93 @@ onBeforeUnmount(() => {
 .manual-chip__del:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+.pot-zones-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+}
+
+.pot-zones-bar__items {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(150px, 1fr));
+  gap: 10px;
+  flex: 1 1 460px;
+}
+
+.pot-zone-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.8125rem;
+}
+
+.pot-zone-item__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.pot-zone-item__range {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.pot-zone-item__select {
+  min-height: 34px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-page);
+  color: var(--text-primary);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.pot-zones-bar__save {
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 0.875rem;
+}
+
+.pot-zone-badges {
+  position: absolute;
+  top: 8px;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+}
+
+.pot-zone-badge {
+  position: absolute;
+  top: 0;
+  display: flex;
+  justify-content: center;
+}
+
+.pot-zone-badge__pill {
+  background: rgba(17, 24, 39, 0.76);
+  color: #f9fafb;
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+@media (max-width: 640px) {
+  .pot-zones-bar__items {
+    grid-template-columns: 1fr;
+  }
 }
 
 .visual-tooltip__row {

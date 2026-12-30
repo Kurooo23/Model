@@ -11,7 +11,7 @@ from chili_analyzer.color_analysis import (
     enrich_detections_with_grabcut,
     render_grabcut_overlay,
 )
-from chili_analyzer.config import AnalyzerConfig
+from chili_analyzer.config import AnalyzerConfig, PotZone
 from chili_analyzer.inference import RtDetrEngine
 from chili_analyzer.spatiotemporal import (
     BoundingBox,
@@ -161,6 +161,14 @@ def check_supabase_connection(url: str | None = None, key: str | None = None) ->
     except Exception:
         manual_boxes_ready = False
 
+    pot_zones_ready = False
+    try:
+        pz_resp = client.table("pot_zones").select("*", count="exact").limit(1).execute()
+        tables_status["pot_zones"] = int(pz_resp.count or 0)
+        pot_zones_ready = True
+    except Exception:
+        pot_zones_ready = False
+
     buckets = client.storage.list_buckets()
     bucket_names = [
         b.name if hasattr(b, "name") else b.get("name", "")
@@ -172,9 +180,49 @@ def check_supabase_connection(url: str | None = None, key: str | None = None) ->
         "supabaseConnected": True,
         "tables": tables_status,
         "manualBoxesTableReady": manual_boxes_ready,
+        "potZonesTableReady": pot_zones_ready,
         "capturesBucketReady": STORAGE_BUCKET in bucket_names,
         "bucketsFound": bucket_names,
     }
+
+
+def _apply_supabase_pot_zones(client, config: AnalyzerConfig) -> AnalyzerConfig:
+    """Memuat konfigurasi varietas pot (Bara / Pelita / Juwita) dari tabel pot_zones Supabase jika tersedia."""
+    try:
+        resp = (
+            client.table("pot_zones")
+            .select("id, variety, x_min, x_max, ripe_ref_index, unripe_threshold_index")
+            .order("x_min")
+            .execute()
+        )
+        rows = resp.data or []
+        if not rows:
+            return config
+        zones = [
+            PotZone.from_dict(
+                {
+                    "id": row["id"],
+                    "variety": row["variety"],
+                    "xMin": row["x_min"],
+                    "xMax": row["x_max"],
+                    **(
+                        {"ripeRefIndex": row["ripe_ref_index"]}
+                        if row.get("ripe_ref_index") is not None
+                        else {}
+                    ),
+                    **(
+                        {"unripeThresholdIndex": row["unripe_threshold_index"]}
+                        if row.get("unripe_threshold_index") is not None
+                        else {}
+                    ),
+                }
+            )
+            for row in rows
+        ]
+        config.pot_zones = zones
+    except Exception:
+        pass
+    return config
 
 
 def _load_manual_boxes_supabase(client, target_date: str) -> list[dict]:
@@ -330,6 +378,7 @@ def run_cloud_pipeline(
     proc = psutil.Process(os.getpid()) if psutil is not None else None
 
     client = create_supabase_client()
+    config = _apply_supabase_pot_zones(client, config)
     now = now_wita()
     resolved_date = target_date or now.strftime("%Y-%m-%d")
     resolved_session_time = session_time or now.strftime("%H:%M")
@@ -553,6 +602,7 @@ def sync_manual_boxes_supabase(
 ) -> dict:
     """Menghitung ulang GrabCut + CIE L*a*b* + tracking spasio-temporal untuk kotak manual di Supabase."""
     client = create_supabase_client()
+    config = _apply_supabase_pot_zones(client, config)
     now = now_wita()
     resolved_date = target_date or now.strftime("%Y-%m-%d")
     epoch_sec = int(now.timestamp())
@@ -626,18 +676,20 @@ def sync_manual_boxes_supabase(
 
             m_rows = manual_by_key.get(key, [])
             manual_enriched: list[RawDetection] = []
-            need_rerender = s_date == resolved_date and (
-                bool(m_rows)
-                or any(d.source == "manual" for d in (prev_sess.detections if prev_sess else []))
-            )
+            need_rerender = s_date == resolved_date and bool(row.get("image_url"))
 
-            if need_rerender and row.get("image_url"):
+            if need_rerender:
                 local_img = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}.jpg"
                 _download_image(str(row["image_url"]), local_img)
+                auto_recomputed = (
+                    enrich_detections_with_grabcut(local_img, auto_dets, config)
+                    if auto_dets
+                    else []
+                )
                 if m_rows:
                     manual_raw = _manual_rows_to_raw(m_rows)
                     manual_enriched = enrich_detections_with_grabcut(local_img, manual_raw, config)
-                merged_dets = [*auto_dets, *manual_enriched]
+                merged_dets = [*auto_recomputed, *manual_enriched]
 
                 seg_local = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}_segmented.jpg"
                 render_grabcut_overlay(

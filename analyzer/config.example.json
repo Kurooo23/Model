@@ -16,8 +16,14 @@
   "morphKernelSize": 3,
   "unripeThresholdIndex": 0.0,
   "harvestTargetIndex": 40.0,
-  "anomalyLThreshold": 25.0,
-  "anomalyDarkRatioThreshold": 0.35,
+  "anomalyLThreshold": 18.0,
+  "anomalyChromaThreshold": 8.0,
+  "anomalyDarkRatioThreshold": 0.45,
+  "potZones": [
+    { "id": "Pot A", "variety": "bara", "xMin": 0.0, "xMax": 0.36, "ripeRefIndex": 35.0 },
+    { "id": "Pot B", "variety": "bara", "xMin": 0.36, "xMax": 0.69, "ripeRefIndex": 35.0 },
+    { "id": "Pot C", "variety": "pelita", "xMin": 0.69, "xMax": 1.0, "ripeRefIndex": 40.0 }
+  ],
   "classes": [
     { "id": 0, "name": "cabai", "maturityIndex": 0.0 }
   ]
