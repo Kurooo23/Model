@@ -17,6 +17,11 @@ on:
           - check-supabase
           - cloud-run
           - sync-manual
+      date:
+        description: 'Tanggal target WITA (YYYY-MM-DD, opsional untuk sync-manual; kosong = hari ini)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -84,12 +89,18 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
 
-      - name: Sinkronisasi & hitung ulang kotak manual (GrabCut + CIE L*a*b*) di Supabase
+      - name: Sinkronisasi & hitung ulang kotak manual + edit zona pot per sesi di Supabase
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'sync-manual' }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-        run: python main.py sync-manual --config config.json
+          TARGET_DATE: ${{ inputs.date }}
+        run: |
+          if [ -n "$TARGET_DATE" ]; then
+            python main.py sync-manual --config config.json --date "$TARGET_DATE"
+          else
+            python main.py sync-manual --config config.json
+          fi
 
       - name: Jalankan capture RTSP + inferensi RT-DETR + GrabCut + kirim ke Supabase
         if: ${{ github.event_name == 'schedule' || inputs.mode == 'cloud-run' }}
