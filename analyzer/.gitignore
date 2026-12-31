@@ -5,3 +5,4 @@ __pycache__/
 models/*.onnx
 config.json
 supabase_manual_boxes.sql
+supabase_update_pot_zones_cba.sql
