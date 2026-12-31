@@ -22,6 +22,8 @@ class ClassSpec:
 
 
 VARIETY_PROFILES: dict[str, dict[str, float]] = {
+    # Umum / Standar: rumus asli Mao dkk. (2025) murni tanpa faktor koreksi varietas (Im_norm = Im_raw, matang >= 40)
+    "umum": {"ripe_ref_index": 40.0, "unripe_threshold_index": 0.0},
     # Cabai Rawit Bara: hijau tua -> hijau kecokelatan/oranye -> merah tua mengkilap (Im_raw >= 35 -> skala 40)
     "bara": {"ripe_ref_index": 35.0, "unripe_threshold_index": 0.0},
     # Cabai Rawit Pelita F1: hijau gelap -> kemerahan/oranye -> merah menyala (skala standar 40)
@@ -42,7 +44,7 @@ class PotZone:
 
     @classmethod
     def from_dict(cls, data: dict) -> PotZone:
-        variety = str(data.get("variety", "pelita")).strip().lower()
+        variety = str(data.get("variety", "umum")).strip().lower()
         preset = VARIETY_PROFILES.get(
             variety, {"ripe_ref_index": 40.0, "unripe_threshold_index": 0.0}
         )
@@ -59,12 +61,12 @@ class PotZone:
 
 
 def _default_pot_zones() -> list[PotZone]:
-    # 3 pot berjajar (kiri -> tengah -> kanan): 2 pot Bara + 1 pot Pelita
-    # (bisa diganti ke "juwita" di config.json — preset ripeRefIndex & unripeThresholdIndex otomatis menyesuaikan)
+    # 3 pot berjajar (kiri -> tengah -> kanan sesuai foto lokasi tertandai):
+    # Pot C (kiri, Umum/Standar) | Pot B (tengah, Bara) | Pot A (kanan, Pelita)
     return [
-        PotZone(id="Pot A", variety="bara", x_min=0.0, x_max=0.36, ripe_ref_index=35.0, unripe_threshold_index=0.0),
-        PotZone(id="Pot B", variety="bara", x_min=0.36, x_max=0.69, ripe_ref_index=35.0, unripe_threshold_index=0.0),
-        PotZone(id="Pot C", variety="pelita", x_min=0.69, x_max=1.0, ripe_ref_index=40.0, unripe_threshold_index=0.0),
+        PotZone(id="Pot C", variety="umum", x_min=0.0, x_max=0.40, ripe_ref_index=40.0, unripe_threshold_index=0.0),
+        PotZone(id="Pot B", variety="bara", x_min=0.40, x_max=0.78, ripe_ref_index=35.0, unripe_threshold_index=0.0),
+        PotZone(id="Pot A", variety="pelita", x_min=0.78, x_max=1.0, ripe_ref_index=40.0, unripe_threshold_index=0.0),
     ]
 
 

@@ -634,15 +634,16 @@ def test_recompute_local_applies_session_pot_zones_override_without_affecting_ot
     }
     (output_dir / "2026-12-30.json").write_text(json.dumps(existing_report), encoding="utf-8")
 
-    # Default global: Pot A = bara. Khusus sesi 13:00 (setelah pot dipindah), Pot A ditukar jadi pelita dengan batas geser ke 0.42
+    # Default global: Pot C (kiri, 0–40%) = umum (ref 40).
+    # Khusus sesi 13:00, Pot C di-edit menjadi bara (ref 35) dengan batas geser ke 0.42
     spz_path = output_dir / "session_pot_zones.json"
     spz_path.write_text(
         json.dumps(
             {
                 "2026-12-30|13:00": [
-                    {"id": "Pot A", "variety": "pelita", "xMin": 0.0, "xMax": 0.42},
-                    {"id": "Pot B", "variety": "bara", "xMin": 0.42, "xMax": 0.72},
-                    {"id": "Pot C", "variety": "bara", "xMin": 0.72, "xMax": 1.0},
+                    {"id": "Pot C", "variety": "bara", "xMin": 0.0, "xMax": 0.42},
+                    {"id": "Pot B", "variety": "bara", "xMin": 0.42, "xMax": 0.78},
+                    {"id": "Pot A", "variety": "pelita", "xMin": 0.78, "xMax": 1.0},
                 ]
             }
         ),
@@ -666,7 +667,24 @@ def test_recompute_local_applies_session_pot_zones_override_without_affecting_ot
 
     rep = json.loads((output_dir / "2026-12-30.json").read_text(encoding="utf-8"))
     obs_by_time = {o["sessionTime"]: o for o in rep["tracks"][0]["observations"]}
-    assert obs_by_time["08:00"]["variety"] == "bara"
-    assert obs_by_time["08:00"]["stage"] == "Matang"
-    assert obs_by_time["13:00"]["variety"] == "pelita"
-    assert obs_by_time["13:00"]["stage"] == "Setengah Matang"
+    assert obs_by_time["08:00"]["potId"] == "Pot C"
+    assert obs_by_time["08:00"]["variety"] == "umum"
+    assert obs_by_time["08:00"]["stage"] == "Setengah Matang"
+    assert obs_by_time["13:00"]["potId"] == "Pot C"
+    assert obs_by_time["13:00"]["variety"] == "bara"
+    assert obs_by_time["13:00"]["stage"] == "Matang"
+
+
+def test_default_pot_zones_match_marked_cba_layout_and_sync_all_dates_flag():
+    from chili_analyzer.cli import build_parser
+
+    cfg = AnalyzerConfig()
+    assert [(z.id, z.variety, z.x_min, z.x_max) for z in cfg.pot_zones] == [
+        ("Pot C", "umum", 0.0, 0.4),
+        ("Pot B", "bara", 0.4, 0.78),
+        ("Pot A", "pelita", 0.78, 1.0),
+    ]
+    args = build_parser().parse_args(["sync-manual", "--all-dates", "--date", "2026-12-31"])
+    assert args.command == "sync-manual"
+    assert args.all_dates is True
+    assert args.date == "2026-12-31"

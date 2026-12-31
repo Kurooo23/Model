@@ -79,8 +79,9 @@ const activeVisualSession = computed(() => {
   }
 })
 
-// Penanda varietas tiap pot (Bara / Pelita / Juwita) yang bisa diatur langsung dari web
+// Penanda varietas tiap pot (Umum / Bara / Pelita / Juwita) yang bisa diatur langsung dari web
 const varietyOptions = [
+  { value: 'umum', label: 'Umum / Standar (ref 40 → 40)' },
   { value: 'bara', label: 'Bara (ref 35 → 40)' },
   { value: 'pelita', label: 'Pelita (ref 40 → 40)' },
   { value: 'juwita', label: 'Juwita (ref 32 → 40)' },
@@ -128,7 +129,7 @@ watch(activeSessionKey, () => {
 })
 
 function handlePotVarietyChange(index, newVariety) {
-  const preset = VARIETY_PRESETS[newVariety] || VARIETY_PRESETS.pelita
+  const preset = VARIETY_PRESETS[newVariety] || VARIETY_PRESETS.umum
   editablePotZones.value = editablePotZones.value.map((z, idx) =>
     idx === index
       ? {
@@ -184,7 +185,7 @@ async function savePotZonesConfig(scope = 'session') {
 
   try {
     const payloadZones = editablePotZones.value.map((z) => {
-      const preset = VARIETY_PRESETS[z.variety] || VARIETY_PRESETS.pelita
+      const preset = VARIETY_PRESETS[z.variety] || VARIETY_PRESETS.umum
       return {
         id: z.id,
         variety: z.variety,

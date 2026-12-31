@@ -22,6 +22,11 @@ on:
         required: false
         default: ''
         type: string
+      all_dates:
+        description: 'Hitung ulang SEMUA tanggal sebelumnya secara kronologis (centang jika baru ganti varietas pot di pertengahan)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -95,12 +100,16 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           TARGET_DATE: ${{ inputs.date }}
+          ALL_DATES: ${{ inputs.all_dates }}
         run: |
+          ARGS=(main.py sync-manual --config config.json)
           if [ -n "$TARGET_DATE" ]; then
-            python main.py sync-manual --config config.json --date "$TARGET_DATE"
-          else
-            python main.py sync-manual --config config.json
+            ARGS+=(--date "$TARGET_DATE")
           fi
+          if [ "$ALL_DATES" = "true" ]; then
+            ARGS+=(--all-dates)
+          fi
+          python "${ARGS[@]}"
 
       - name: Jalankan capture RTSP + inferensi RT-DETR + GrabCut + kirim ke Supabase
         if: ${{ github.event_name == 'schedule' || inputs.mode == 'cloud-run' }}

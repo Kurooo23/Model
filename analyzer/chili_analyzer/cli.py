@@ -543,9 +543,14 @@ def build_parser() -> argparse.ArgumentParser:
     sync_manual_p = sub.add_parser(
         "sync-manual",
         parents=[config_parent],
-        help="Sinkronkan & hitung ulang GrabCut untuk kotak manual dari tabel manual_boxes Supabase",
+        help="Sinkronkan & hitung ulang GrabCut untuk kotak manual dan edit varietas pot di Supabase",
     )
     sync_manual_p.add_argument("--date", type=str, default=None, help="Tanggal WITA YYYY-MM-DD")
+    sync_manual_p.add_argument(
+        "--all-dates",
+        action="store_true",
+        help="Hitung ulang seluruh tanggal secara kronologis (mis. setelah mengganti varietas pot di pertengahan)",
+    )
 
     track_p = sub.add_parser(
         "track-json",
@@ -679,9 +684,17 @@ def _cmd_debug_grabcut(config: AnalyzerConfig, args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_sync_manual(config: AnalyzerConfig, target_date: str | None) -> int:
+def _cmd_sync_manual(
+    config: AnalyzerConfig,
+    target_date: str | None,
+    all_dates: bool = False,
+) -> int:
     try:
-        result = sync_manual_boxes_supabase(config=config, target_date=target_date)
+        result = sync_manual_boxes_supabase(
+            config=config,
+            target_date=target_date,
+            all_dates=all_dates,
+        )
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
         return 1
@@ -727,7 +740,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "cloud-run":
         return _cmd_cloud_run(args.config, config, args)
     if args.command == "sync-manual":
-        return _cmd_sync_manual(config, args.date)
+        return _cmd_sync_manual(config, args.date, args.all_dates)
     if args.command == "debug-grabcut":
         return _cmd_debug_grabcut(config, args)
     return 1

@@ -20,9 +20,9 @@
   "anomalyChromaThreshold": 8.0,
   "anomalyDarkRatioThreshold": 0.45,
   "potZones": [
-    { "id": "Pot A", "variety": "bara", "xMin": 0.0, "xMax": 0.36, "ripeRefIndex": 35.0 },
-    { "id": "Pot B", "variety": "bara", "xMin": 0.36, "xMax": 0.69, "ripeRefIndex": 35.0 },
-    { "id": "Pot C", "variety": "pelita", "xMin": 0.69, "xMax": 1.0, "ripeRefIndex": 40.0 }
+    { "id": "Pot C", "variety": "umum", "xMin": 0.0, "xMax": 0.40, "ripeRefIndex": 40.0, "unripeThresholdIndex": 0.0 },
+    { "id": "Pot B", "variety": "bara", "xMin": 0.40, "xMax": 0.78, "ripeRefIndex": 35.0, "unripeThresholdIndex": 0.0 },
+    { "id": "Pot A", "variety": "pelita", "xMin": 0.78, "xMax": 1.0, "ripeRefIndex": 40.0, "unripeThresholdIndex": 0.0 }
   ],
   "classes": [
     { "id": 0, "name": "cabai", "maturityIndex": 0.0 }

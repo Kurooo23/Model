@@ -14,15 +14,16 @@ const MANUAL_BOXES_FILE = path.join(RESULTS_DIR, 'manual_boxes.json');
 const SESSION_POT_ZONES_FILE = path.join(RESULTS_DIR, 'session_pot_zones.json');
 
 const VARIETY_PRESETS = {
+  umum: { ripeRefIndex: 40.0, unripeThresholdIndex: 0.0 },
   bara: { ripeRefIndex: 35.0, unripeThresholdIndex: 0.0 },
   pelita: { ripeRefIndex: 40.0, unripeThresholdIndex: 0.0 },
   juwita: { ripeRefIndex: 32.0, unripeThresholdIndex: 4.0 },
 };
 
 const DEFAULT_POT_ZONES = [
-  { id: 'Pot A', variety: 'bara', xMin: 0.0, xMax: 0.36, ...VARIETY_PRESETS.bara },
-  { id: 'Pot B', variety: 'bara', xMin: 0.36, xMax: 0.69, ...VARIETY_PRESETS.bara },
-  { id: 'Pot C', variety: 'pelita', xMin: 0.69, xMax: 1.0, ...VARIETY_PRESETS.pelita },
+  { id: 'Pot C', variety: 'umum', xMin: 0.0, xMax: 0.4, ...VARIETY_PRESETS.umum },
+  { id: 'Pot B', variety: 'bara', xMin: 0.4, xMax: 0.78, ...VARIETY_PRESETS.bara },
+  { id: 'Pot A', variety: 'pelita', xMin: 0.78, xMax: 1.0, ...VARIETY_PRESETS.pelita },
 ];
 
 let cachedVerifiedPython = null;
@@ -235,8 +236,8 @@ function normalizePotZones(rawZones) {
     const z = rawZones[i];
     if (!z || typeof z !== 'object') return null;
     const id = String(z.id || `Pot ${String.fromCharCode(65 + i)}`).trim();
-    const rawVar = String(z.variety || 'pelita').trim().toLowerCase();
-    const variety = VARIETY_PRESETS[rawVar] ? rawVar : 'pelita';
+    const rawVar = String(z.variety || 'umum').trim().toLowerCase();
+    const variety = VARIETY_PRESETS[rawVar] ? rawVar : 'umum';
     const preset = VARIETY_PRESETS[variety];
     const xMin = Number(z.xMin);
     const xMax = Number(z.xMax);

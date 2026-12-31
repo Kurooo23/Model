@@ -660,9 +660,40 @@ def _download_image(url: str, dst_path: Path) -> Path:
 def sync_manual_boxes_supabase(
     config: AnalyzerConfig,
     target_date: str | None = None,
+    all_dates: bool = False,
 ) -> dict:
-    """Menghitung ulang GrabCut + CIE L*a*b* + tracking spasio-temporal untuk kotak manual di Supabase."""
+    """Menghitung ulang GrabCut + CIE L*a*b* + tracking spasio-temporal untuk kotak manual & edit pot di Supabase.
+    Jika all_dates=True, seluruh tanggal historis (kronologis) dihitung ulang agar laju pematangan konsisten
+    setelah varietas pot diganti di pertengahan pengamatan."""
     client = create_supabase_client()
+    if all_dates:
+        q = client.table("capture_sessions").select("capture_date").order("capture_date")
+        if target_date:
+            q = q.lte("capture_date", target_date)
+        rows = q.execute().data or []
+        unique_dates = sorted({str(r["capture_date"]) for r in rows if r.get("capture_date")})
+        if not unique_dates:
+            return {
+                "ok": True,
+                "status": "empty",
+                "allDates": True,
+                "datesRecomputed": [],
+                "message": "Belum ada sesi capture di Supabase untuk dihitung ulang.",
+            }
+        per_date_results = []
+        for d in unique_dates:
+            per_date_results.append(
+                sync_manual_boxes_supabase(config=config, target_date=d, all_dates=False)
+            )
+        return {
+            "ok": True,
+            "status": "ok",
+            "allDates": True,
+            "datesRecomputed": unique_dates,
+            "totalDates": len(unique_dates),
+            "lastDateResult": per_date_results[-1],
+        }
+
     config = _apply_supabase_pot_zones(client, config)
     now = now_wita()
     resolved_date = target_date or now.strftime("%Y-%m-%d")

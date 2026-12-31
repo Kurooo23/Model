@@ -52,15 +52,16 @@ export async function checkSupabaseHealth() {
 }
 
 export const VARIETY_PRESETS = {
+  umum: { label: 'Umum / Standar', ripeRefIndex: 40, unripeThresholdIndex: 0 },
   bara: { label: 'Bara', ripeRefIndex: 35, unripeThresholdIndex: 0 },
   pelita: { label: 'Pelita', ripeRefIndex: 40, unripeThresholdIndex: 0 },
   juwita: { label: 'Juwita', ripeRefIndex: 32, unripeThresholdIndex: 4 },
 }
 
 export const DEFAULT_POT_ZONES = [
-  { id: 'Pot A', variety: 'bara', xMin: 0.0, xMax: 0.36, ...VARIETY_PRESETS.bara },
-  { id: 'Pot B', variety: 'bara', xMin: 0.36, xMax: 0.69, ...VARIETY_PRESETS.bara },
-  { id: 'Pot C', variety: 'pelita', xMin: 0.69, xMax: 1.0, ...VARIETY_PRESETS.pelita },
+  { id: 'Pot C', variety: 'umum', xMin: 0.0, xMax: 0.4, ...VARIETY_PRESETS.umum },
+  { id: 'Pot B', variety: 'bara', xMin: 0.4, xMax: 0.78, ...VARIETY_PRESETS.bara },
+  { id: 'Pot A', variety: 'pelita', xMin: 0.78, xMax: 1.0, ...VARIETY_PRESETS.pelita },
 ]
 
 export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
@@ -124,8 +125,8 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
   const potZones =
     potZonesTableReady && Array.isArray(potZonesRes.data) && potZonesRes.data.length > 0
       ? potZonesRes.data.map((row) => {
-          const v = String(row.variety || 'pelita').toLowerCase()
-          const preset = VARIETY_PRESETS[v] || VARIETY_PRESETS.pelita
+          const v = String(row.variety || 'umum').toLowerCase()
+          const preset = VARIETY_PRESETS[v] || VARIETY_PRESETS.umum
           return {
             id: row.id,
             variety: v,
@@ -147,8 +148,8 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
     for (const row of sessionPotZonesRes.data) {
       const sTime = String(row.session_time || '').trim()
       if (!sTime) continue
-      const v = String(row.variety || 'pelita').toLowerCase()
-      const preset = VARIETY_PRESETS[v] || VARIETY_PRESETS.pelita
+      const v = String(row.variety || 'umum').toLowerCase()
+      const preset = VARIETY_PRESETS[v] || VARIETY_PRESETS.umum
       if (!sessionPotZones[sTime]) sessionPotZones[sTime] = []
       sessionPotZones[sTime].push({
         id: row.pot_id,
@@ -228,8 +229,8 @@ export async function saveSupabasePotZones(potZones) {
   }
 
   const rows = potZones.map((z) => {
-    const v = String(z.variety || 'pelita').toLowerCase()
-    const preset = VARIETY_PRESETS[v] || VARIETY_PRESETS.pelita
+    const v = String(z.variety || 'umum').toLowerCase()
+    const preset = VARIETY_PRESETS[v] || VARIETY_PRESETS.umum
     return {
       id: z.id,
       variety: v,
@@ -254,8 +255,8 @@ export async function saveSupabaseSessionPotZones({ date, sessionTime, potZones 
   }
 
   const rows = potZones.map((z) => {
-    const v = String(z.variety || 'pelita').toLowerCase()
-    const preset = VARIETY_PRESETS[v] || VARIETY_PRESETS.pelita
+    const v = String(z.variety || 'umum').toLowerCase()
+    const preset = VARIETY_PRESETS[v] || VARIETY_PRESETS.umum
     return {
       capture_date: date,
       session_time: sessionTime,
