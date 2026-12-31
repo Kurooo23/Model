@@ -62,9 +62,17 @@ jobs:
         run: |
           mkdir -p models
           if [ ! -f models/best.onnx ]; then
-            echo "Mengunduh best.onnx dari GitHub Releases..."
-            gh release download --pattern "*.onnx" --dir models || echo "Belum ada release .onnx ditemukan."
+            echo "Mengunduh model .onnx dari GitHub Releases..."
+            gh release download --pattern "*.onnx" --dir models --clobber || echo "Belum ada release .onnx ditemukan."
+            if [ ! -f models/best.onnx ]; then
+              FIRST_ONNX=$(ls -1 models/*.onnx 2>/dev/null | head -n 1 || true)
+              if [ -n "$FIRST_ONNX" ]; then
+                echo "Menyalin $FIRST_ONNX -> models/best.onnx"
+                cp "$FIRST_ONNX" models/best.onnx
+              fi
+            fi
           fi
+          ls -lh models/
 
       - name: Tes koneksi ke Supabase (tabel & Storage bucket)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'check-supabase' }}
