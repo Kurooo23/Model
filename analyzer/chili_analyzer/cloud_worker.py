@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from chili_analyzer.color_analysis import (
+    apply_detection_overrides,
     enrich_detections_with_grabcut,
     render_grabcut_overlay,
 )
@@ -177,6 +178,14 @@ def check_supabase_connection(url: str | None = None, key: str | None = None) ->
     except Exception:
         session_pot_zones_ready = False
 
+    detection_overrides_ready = False
+    try:
+        do_resp = client.table("detection_overrides").select("*", count="exact").limit(1).execute()
+        tables_status["detection_overrides"] = int(do_resp.count or 0)
+        detection_overrides_ready = True
+    except Exception:
+        detection_overrides_ready = False
+
     buckets = client.storage.list_buckets()
     bucket_names = [
         b.name if hasattr(b, "name") else b.get("name", "")
@@ -190,6 +199,7 @@ def check_supabase_connection(url: str | None = None, key: str | None = None) ->
         "manualBoxesTableReady": manual_boxes_ready,
         "potZonesTableReady": pot_zones_ready,
         "sessionPotZonesTableReady": session_pot_zones_ready,
+        "detectionOverridesTableReady": detection_overrides_ready,
         "capturesBucketReady": STORAGE_BUCKET in bucket_names,
         "bucketsFound": bucket_names,
     }
@@ -281,6 +291,21 @@ def _load_session_pot_zones_supabase(
     for zones in grouped.values():
         zones.sort(key=lambda z: z.x_min)
     return grouped
+
+
+def _load_detection_overrides_supabase(client, target_date: str) -> list[dict]:
+    """Membaca koreksi deteksi (delete / not_anomaly / mark_anomaly) dari tabel detection_overrides."""
+    try:
+        resp = (
+            client.table("detection_overrides")
+            .select("id, capture_date, session_time, bbox_x1, bbox_y1, bbox_x2, bbox_y2, action, note")
+            .lte("capture_date", target_date)
+            .order("created_at")
+            .execute()
+        )
+        return resp.data or []
+    except Exception:
+        return []
 
 
 def _load_manual_boxes_supabase(client, target_date: str) -> list[dict]:
@@ -743,6 +768,12 @@ def sync_manual_boxes_supabase(
         key = (str(row["capture_date"]), str(row["session_time"]))
         manual_by_key.setdefault(key, []).append(row)
 
+    override_rows = _load_detection_overrides_supabase(client, resolved_date)
+    overrides_by_key: dict[tuple[str, str], list[dict]] = {}
+    for row in override_rows:
+        key = (str(row["capture_date"]), str(row["session_time"]))
+        overrides_by_key.setdefault(key, []).append(row)
+
     session_pot_zones = _load_session_pot_zones_supabase(client, resolved_date)
 
     all_sessions: list[SessionDetections] = []
@@ -785,7 +816,10 @@ def sync_manual_boxes_supabase(
                 if m_rows:
                     manual_raw = _manual_rows_to_raw(m_rows)
                     manual_enriched = enrich_detections_with_grabcut(local_img, manual_raw, session_cfg)
-                merged_dets = [*auto_recomputed, *manual_enriched]
+                s_overrides = overrides_by_key.get(key, [])
+                merged_dets = apply_detection_overrides(
+                    [*auto_recomputed, *manual_enriched], s_overrides, session_cfg
+                )
 
                 seg_local = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}_segmented.jpg"
                 render_grabcut_overlay(

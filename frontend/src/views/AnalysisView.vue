@@ -5,7 +5,9 @@ import { buildApiUrl } from '@/config/api'
 import {
   DEFAULT_POT_ZONES,
   VARIETY_PRESETS,
+  addSupabaseDetectionOverride,
   addSupabaseManualBox,
+  deleteSupabaseDetectionOverride,
   deleteSupabaseManualBox,
   deleteSupabaseSessionPotZones,
   fetchSupabaseAnalysis,
@@ -49,6 +51,10 @@ const harvestTargetIndex = computed(() =>
 )
 const capturedSessions = computed(() => analysisPayload.value?.capturedSessions ?? [])
 const manualBoxes = computed(() => analysisPayload.value?.manualBoxes ?? [])
+const detectionOverrides = computed(() => analysisPayload.value?.detectionOverrides ?? [])
+const selectedBox = ref(null)
+const isSavingOverride = ref(false)
+const isSyncingSupabase = ref(false)
 
 const activeVisualSession = computed(() => {
   const sessions = report.value?.sessions ?? []
@@ -362,6 +368,222 @@ const sessionManualBoxes = computed(() => {
   })
 })
 
+const sessionOverrides = computed(() => {
+  const sess = activeVisualSession.value
+  if (!sess) return []
+  return detectionOverrides.value.filter(
+    (ov) => ov.date === sess.date && (!ov.sessionTime || ov.sessionTime === sess.sessionTime),
+  )
+})
+
+function computeBoxIou(a, b) {
+  const ix1 = Math.max(a.x1, b.x1)
+  const iy1 = Math.max(a.y1, b.y1)
+  const ix2 = Math.min(a.x2, b.x2)
+  const iy2 = Math.min(a.y2, b.y2)
+  const iw = Math.max(0, ix2 - ix1)
+  const ih = Math.max(0, iy2 - iy1)
+  const inter = iw * ih
+  if (inter <= 0) return 0
+  const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1)
+  const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1)
+  const union = areaA + areaB - inter
+  return union > 0 ? inter / union : 0
+}
+
+function findMatchingOverride(bbox) {
+  let matched = null
+  let best = 0
+  for (const ov of sessionOverrides.value) {
+    const iou = computeBoxIou(bbox, ov.bbox)
+    if (iou >= 0.4 && iou >= best) {
+      best = iou
+      matched = ov
+    }
+  }
+  return matched
+}
+
+function formatOverrideAction(action) {
+  if (action === 'delete') return 'Hapus Salah Deteksi'
+  if (action === 'not_anomaly') return 'Jadikan Cabai (Bukan Anomali)'
+  if (action === 'mark_anomaly') return 'Tandai Anomali'
+  return action
+}
+
+function handleBoxClick(item) {
+  if (isDrawingMode.value) return
+  selectedBox.value = selectedBox.value?.key === item.key ? null : item
+}
+
+async function applyBoxOverride(item, action) {
+  const sess = activeVisualSession.value
+  if (!sess || !item?.bbox || isSavingOverride.value) return
+  isSavingOverride.value = true
+  manualBoxFeedback.value = {
+    tone: 'info',
+    message: isSupabaseEnabled
+      ? `Menyimpan koreksi (${formatOverrideAction(action)}) ke Supabase...`
+      : `Menyimpan koreksi (${formatOverrideAction(action)}) & menghitung ulang...`,
+  }
+
+  try {
+    if (isSupabaseEnabled) {
+      await addSupabaseDetectionOverride({
+        date: sess.date,
+        sessionTime: sess.sessionTime,
+        bbox: item.bbox,
+        action,
+        note: `${item.trackId || ''} (${action})`.trim(),
+      })
+      selectedBox.value = null
+      await fetchAnalysisData()
+      manualBoxFeedback.value = {
+        tone: 'ok',
+        message: `Koreksi "${formatOverrideAction(action)}" tersimpan di Supabase. Klik tombol "↻ Sync & Hitung Ulang" di atas untuk memperbarui hasil GrabCut.`,
+      }
+      return
+    }
+
+    const response = await fetch(buildApiUrl('/analysis/detection-overrides'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        date: sess.date,
+        sessionTime: sess.sessionTime,
+        bbox: item.bbox,
+        action,
+        note: `${item.trackId || ''} (${action})`.trim(),
+      }),
+    })
+    const payload = await response.json()
+    if (!response.ok || !payload.ok) {
+      manualBoxFeedback.value = {
+        tone: 'error',
+        message: payload.message || 'Gagal menyimpan koreksi kotak deteksi.',
+      }
+      return
+    }
+    selectedBox.value = null
+    await fetchAnalysisData()
+    manualBoxFeedback.value = {
+      tone: 'ok',
+      message: `Koreksi "${formatOverrideAction(action)}" berhasil diterapkan & dihitung ulang.`,
+    }
+  } catch (err) {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message:
+        err instanceof Error
+          ? `Gagal menyimpan koreksi: ${err.message}`
+          : 'Gagal menyimpan koreksi deteksi.',
+    }
+  } finally {
+    isSavingOverride.value = false
+  }
+}
+
+async function removeDetectionOverride(overrideId) {
+  if (!overrideId || isSavingOverride.value) return
+  isSavingOverride.value = true
+  manualBoxFeedback.value = {
+    tone: 'info',
+    message: 'Membatalkan koreksi deteksi...',
+  }
+  try {
+    if (isSupabaseEnabled) {
+      await deleteSupabaseDetectionOverride(overrideId)
+      await fetchAnalysisData()
+      manualBoxFeedback.value = {
+        tone: 'ok',
+        message: 'Koreksi dibatalkan. Klik "↻ Sync & Hitung Ulang" untuk menyegarkan hasil.',
+      }
+      return
+    }
+
+    const query = new URLSearchParams({ date: selectedDate.value })
+    const response = await fetch(
+      buildApiUrl(`/analysis/detection-overrides/${encodeURIComponent(overrideId)}?${query.toString()}`),
+      { method: 'DELETE' },
+    )
+    const payload = await response.json()
+    if (!response.ok || !payload.ok) {
+      manualBoxFeedback.value = {
+        tone: 'error',
+        message: payload.message || 'Gagal membatalkan koreksi.',
+      }
+      return
+    }
+    await fetchAnalysisData()
+    manualBoxFeedback.value = {
+      tone: 'ok',
+      message: 'Koreksi dibatalkan & hasil analisis sudah dihitung ulang.',
+    }
+  } catch (err) {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message:
+        err instanceof Error ? `Gagal membatalkan koreksi: ${err.message}` : 'Gagal membatalkan koreksi.',
+    }
+  } finally {
+    isSavingOverride.value = false
+  }
+}
+
+async function triggerSupabaseSync(allDates = false) {
+  if (isSyncingSupabase.value) return
+  isSyncingSupabase.value = true
+  manualBoxFeedback.value = {
+    tone: 'info',
+    message: allDates
+      ? 'Menghitung ulang SEMUA tanggal di Supabase (GrabCut + varietas pot + koreksi kotak)...'
+      : `Menjalankan Sync GrabCut untuk tanggal ${selectedDate.value} ke Supabase...`,
+  }
+  try {
+    const response = await fetch(buildApiUrl('/analysis/sync-supabase'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        date: selectedDate.value,
+        allDates,
+      }),
+    })
+    const contentType = response.headers.get('content-type') || ''
+    if (!contentType.includes('application/json')) {
+      manualBoxFeedback.value = {
+        tone: 'error',
+        message:
+          'Backend lokal belum menyala. Jalankan `npm start` di folder backend (atau jalankan workflow `sync-manual` di GitHub Actions).',
+      }
+      return
+    }
+    const payload = await response.json()
+    if (!response.ok || !payload.ok) {
+      manualBoxFeedback.value = {
+        tone: 'error',
+        message: payload.message || 'Sync Supabase gagal dijalankan.',
+      }
+      return
+    }
+    selectedBox.value = null
+    await fetchAnalysisData()
+    manualBoxFeedback.value = {
+      tone: 'ok',
+      message: allDates
+        ? `Sync selesai! ${payload.totalDates ?? ''} tanggal di Supabase sudah dihitung ulang.`
+        : `Sync selesai! ${payload.totalTracks ?? 0} buah pada ${selectedDate.value} sudah diperbarui di Supabase.`,
+    }
+  } catch {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message:
+        'Tidak bisa terhubung ke backend lokal untuk Sync. Pastikan `backend/server.js` menyala atau jalankan `sync-manual` di GitHub Actions.',
+    }
+  } finally {
+    isSyncingSupabase.value = false
+  }
+}
+
 const overlayBoxes = computed(() => {
   const sess = activeVisualSession.value
   const tracks = report.value?.tracks ?? []
@@ -376,6 +598,7 @@ const overlayBoxes = computed(() => {
       if (!obs?.bbox) continue
       const isManual = obs.source === 'manual'
       if (obs.manualId) coveredManualIds.add(String(obs.manualId))
+      const matchedOverride = findMatchingOverride(obs.bbox)
       items.push({
         key: obs.manualId ? `manual-${obs.manualId}` : `${track.trackId}-${obs.sessionTime}`,
         trackId: track.trackId,
@@ -391,6 +614,7 @@ const overlayBoxes = computed(() => {
         isManual,
         manualId: obs.manualId || null,
         pendingSync: false,
+        pendingOverrideAction: matchedOverride?.action || null,
       })
     }
   }
@@ -1080,6 +1304,15 @@ onBeforeUnmount(() => {
             >
               {{ isDrawingMode ? 'Selesai Menggambar' : '+ Tambah Kotak Manual' }}
             </button>
+            <button
+              v-if="isSupabaseEnabled"
+              type="button"
+              class="toggle-pill toggle-pill--sync"
+              :disabled="isSyncingSupabase"
+              @click="triggerSupabaseSync(false)"
+            >
+              {{ isSyncingSupabase ? 'Menyinkronkan...' : '↻ Sync & Hitung Ulang' }}
+            </button>
           </div>
         </div>
 
@@ -1231,15 +1464,24 @@ onBeforeUnmount(() => {
               :y="item.bbox.y1 * 1000"
               :width="Math.max(4, (item.bbox.x2 - item.bbox.x1) * 1000)"
               :height="Math.max(4, (item.bbox.y2 - item.bbox.y1) * 1000)"
-              :stroke="stageStrokeColor(item.stage, item.isAnomaly, item.pendingSync)"
-              :stroke-dasharray="item.isManual ? '8 4' : undefined"
-              stroke-width="3"
-              fill="transparent"
+              :stroke="
+                selectedBox?.key === item.key
+                  ? '#38bdf8'
+                  : item.pendingOverrideAction === 'delete'
+                    ? '#9ca3af'
+                    : stageStrokeColor(item.stage, item.isAnomaly, item.pendingSync)
+              "
+              :stroke-dasharray="
+                item.isManual || item.pendingOverrideAction === 'delete' ? '8 4' : undefined
+              "
+              :stroke-width="selectedBox?.key === item.key ? 5 : 3"
+              :fill="selectedBox?.key === item.key ? 'rgba(56, 189, 248, 0.16)' : 'transparent'"
               class="visual-stage__box"
               :class="{ 'visual-stage__box--disabled': isDrawingMode }"
               tabindex="0"
               @mouseenter="!isDrawingMode && (hoveredTrack = item)"
               @focus="!isDrawingMode && (hoveredTrack = item)"
+              @click.stop="handleBoxClick(item)"
             />
             <rect
               v-if="draftRect"
@@ -1312,6 +1554,90 @@ onBeforeUnmount(() => {
             <p v-else class="visual-tooltip__row">
               <span>Status:</span> <strong>Anomali (dikecualikan dari estimasi)</strong>
             </p>
+            <p v-if="hoveredTrack.pendingOverrideAction" class="visual-tooltip__row">
+              <span>Koreksi:</span>
+              <strong>{{ formatOverrideAction(hoveredTrack.pendingOverrideAction) }}</strong>
+            </p>
+            <p class="visual-tooltip__hint">Klik kotak untuk ubah status / hapus</p>
+          </div>
+        </div>
+
+        <div v-if="selectedBox && !isDrawingMode" class="box-action-bar" role="region" aria-label="Aksi koreksi kotak terpilih">
+          <div class="box-action-bar__info">
+            <strong class="mono">{{ selectedBox.trackId }}</strong>
+            <span>
+              · {{ selectedBox.potId || 'Zona -' }}
+              <template v-if="selectedBox.variety">({{ formatVarietyName(selectedBox.variety) }})</template>
+              · <strong>{{ selectedBox.stage }}</strong>
+            </span>
+          </div>
+          <div class="box-action-bar__buttons">
+            <template v-if="selectedBox.isManual && selectedBox.manualId">
+              <button
+                type="button"
+                class="btn btn--danger-outline box-action-bar__btn"
+                :disabled="isSavingManualBox"
+                @click="removeManualBox(selectedBox.manualId); selectedBox = null"
+              >
+                ✕ Hapus Kotak Manual
+              </button>
+            </template>
+            <template v-else>
+              <button
+                v-if="selectedBox.isAnomaly"
+                type="button"
+                class="btn btn--primary box-action-bar__btn"
+                :disabled="isSavingOverride"
+                @click="applyBoxOverride(selectedBox, 'not_anomaly')"
+              >
+                ✓ Jadikan Cabai (Bukan Anomali)
+              </button>
+              <button
+                v-else
+                type="button"
+                class="btn btn--secondary box-action-bar__btn"
+                :disabled="isSavingOverride"
+                @click="applyBoxOverride(selectedBox, 'mark_anomaly')"
+              >
+                ! Tandai Anomali
+              </button>
+              <button
+                type="button"
+                class="btn btn--danger-outline box-action-bar__btn"
+                :disabled="isSavingOverride"
+                @click="applyBoxOverride(selectedBox, 'delete')"
+              >
+                ✕ Hapus Kotak Salah Deteksi
+              </button>
+            </template>
+            <button
+              type="button"
+              class="btn btn--secondary box-action-bar__btn"
+              @click="selectedBox = null"
+            >
+              Tutup
+            </button>
+          </div>
+        </div>
+
+        <div v-if="sessionOverrides.length" class="manual-chips">
+          <p class="manual-chips__label">
+            Koreksi Deteksi pada Sesi Ini ({{ sessionOverrides.length }}):
+          </p>
+          <div class="manual-chips__list">
+            <div v-for="ov in sessionOverrides" :key="ov.id" class="manual-chip">
+              <span class="mono">{{ formatOverrideAction(ov.action) }}</span>
+              <span v-if="ov.note" class="manual-chip__meta">{{ ov.note }}</span>
+              <button
+                type="button"
+                class="manual-chip__del"
+                :disabled="isSavingOverride"
+                aria-label="Batalkan koreksi deteksi"
+                @click="removeDetectionOverride(ov.id)"
+              >
+                ×
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1951,6 +2277,73 @@ onBeforeUnmount(() => {
   padding: 3px 10px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+.toggle-pill--sync {
+  border-color: #0284c7;
+  color: #0369a1;
+  background: rgba(2, 132, 199, 0.08);
+  font-weight: 700;
+}
+
+.toggle-pill--sync:hover:not(:disabled) {
+  background: #0284c7;
+  color: #ffffff;
+}
+
+.visual-tooltip__hint {
+  margin: 6px 0 0;
+  padding-top: 5px;
+  border-top: 1px solid rgba(255, 255, 255, 0.16);
+  font-size: 0.72rem;
+  color: #93c5fd;
+}
+
+.box-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #38bdf8;
+  background: rgba(14, 165, 233, 0.08);
+}
+
+.box-action-bar__info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+}
+
+.box-action-bar__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.box-action-bar__btn {
+  min-height: 34px;
+  padding: 5px 12px;
+  font-size: 0.8125rem;
+}
+
+.btn--danger-outline {
+  border: 1px solid #dc2626;
+  background: transparent;
+  color: #dc2626;
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn--danger-outline:hover:not(:disabled) {
+  background: #dc2626;
+  color: #ffffff;
 }
 
 @media (max-width: 640px) {

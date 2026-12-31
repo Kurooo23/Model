@@ -7,6 +7,7 @@ from chili_analyzer.cli import main as cli_main
 from chili_analyzer.cli import parse_wita_epoch, scan_captured_frames
 from chili_analyzer.color_analysis import (
     analyze_chili_color,
+    apply_detection_overrides,
     apply_polygon_roi,
     auto_white_balance,
     classify_maturity_stage,
@@ -688,3 +689,32 @@ def test_default_pot_zones_match_marked_cba_layout_and_sync_all_dates_flag():
     assert args.command == "sync-manual"
     assert args.all_dates is True
     assert args.date == "2026-12-31"
+
+
+def test_detection_overrides_delete_and_toggle_anomaly():
+    cfg = AnalyzerConfig()
+    # 1) Kotak anomali di Pot A (x ~ 0.90) yang sebenarnya cabai mentah (Im = -15.0)
+    det_anom = _sample_det(3, "Anomali", -15.0, 0.85, 0.30, is_anomaly=True)
+    # 2) Kotak false positive (kayu di pinggir kanan x ~ 0.97)
+    det_fp = _sample_det(1, "Setengah Matang", 12.0, 0.95, 0.32, is_anomaly=False)
+    # 3) Kotak normal di Pot B (x ~ 0.50) yang ditandai anomali manual
+    det_norm = _sample_det(0, "Mentah", -10.0, 0.48, 0.25, is_anomaly=False)
+
+    overrides = [
+        {"bbox": {"x1": 0.85, "y1": 0.30, "x2": 0.95, "y2": 0.45}, "action": "not_anomaly"},
+        {"bbox": {"x1": 0.95, "y1": 0.32, "x2": 1.00, "y2": 0.47}, "action": "delete"},
+        {"bbox": {"x1": 0.48, "y1": 0.25, "x2": 0.58, "y2": 0.40}, "action": "mark_anomaly"},
+    ]
+
+    updated = apply_detection_overrides([det_anom, det_fp, det_norm], overrides, cfg)
+    assert len(updated) == 2
+
+    # det_anom berubah menjadi Mentah (bukan Anomali)
+    assert updated[0].is_anomaly is False
+    assert updated[0].class_name == "Mentah"
+    assert updated[0].class_id == 0
+
+    # det_fp dihapus; det_norm berubah menjadi Anomali
+    assert updated[1].is_anomaly is True
+    assert updated[1].class_name == "Anomali"
+    assert updated[1].class_id == 3

@@ -26,6 +26,10 @@ const {
   getSessionPotZones,
   savePotZones,
   deleteSessionPotZones,
+  getDetectionOverrides,
+  addDetectionOverride,
+  deleteDetectionOverride,
+  syncSupabaseAnalysis,
   scanCapturedSessions,
   CAPTURES_DIR,
   RESULTS_DIR,
@@ -233,6 +237,51 @@ app.delete('/analysis/pot-zones', async (req, res) => {
   const sessionTime = typeof req.query.sessionTime === 'string' ? req.query.sessionTime : '';
   const result = await deleteSessionPotZones({ date, sessionTime });
   const statusCode = result.ok ? 200 : result.status === 'invalid_input' ? 400 : 500;
+  res.status(statusCode).json(result);
+});
+
+app.get('/analysis/detection-overrides', (req, res) => {
+  const date = req.query.date ? resolveWitaDate(req.query.date) : null;
+  res.json({ ok: true, date, detectionOverrides: getDetectionOverrides(date) });
+});
+
+app.post('/analysis/detection-overrides', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const date = resolveWitaDate(body.date);
+  const result = await addDetectionOverride({
+    date,
+    sessionTime: body.sessionTime,
+    bbox: body.bbox,
+    action: body.action,
+    note: body.note,
+  });
+  const statusCode = result.ok ? 200 : result.status === 'invalid_input' ? 400 : 500;
+  res.status(statusCode).json(result);
+});
+
+app.delete('/analysis/detection-overrides/:id', async (req, res) => {
+  const date = req.query.date ? resolveWitaDate(req.query.date) : null;
+  const result = await deleteDetectionOverride({ id: req.params.id, date });
+  const statusCode = result.ok
+    ? 200
+    : result.status === 'not_found'
+      ? 404
+      : result.status === 'invalid_input'
+        ? 400
+        : 500;
+  res.status(statusCode).json(result);
+});
+
+app.post('/analysis/sync-supabase', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const date = body.date ? resolveWitaDate(body.date) : null;
+  const allDates = Boolean(body.allDates);
+  const result = await syncSupabaseAnalysis({ date, allDates });
+  const statusCode = result.ok
+    ? 200
+    : result.status === 'missing_credentials' || result.status === 'analyzer_not_ready'
+      ? 409
+      : 500;
   res.status(statusCode).json(result);
 });
 

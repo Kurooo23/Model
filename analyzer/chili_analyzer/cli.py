@@ -15,6 +15,7 @@ from chili_analyzer.cloud_worker import (
     sync_manual_boxes_supabase,
 )
 from chili_analyzer.color_analysis import (
+    apply_detection_overrides,
     enrich_detections_with_grabcut,
     render_grabcut_overlay,
 )
@@ -172,6 +173,33 @@ def load_local_session_pot_zones(
     return result
 
 
+def load_local_detection_overrides(overrides_path: Path | None) -> list[dict]:
+    if overrides_path is None or not overrides_path.exists():
+        return []
+    try:
+        parsed = json.loads(overrides_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _match_overrides_for_frame(
+    frame: CapturedFrame,
+    overrides: list[dict],
+) -> list[dict]:
+    matched: list[dict] = []
+    for entry in overrides:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("date") or "") != frame.date:
+            continue
+        s_time = str(entry.get("sessionTime") or "").strip()
+        if s_time and s_time != frame.session_time:
+            continue
+        matched.append(entry)
+    return matched
+
+
 def _match_manual_entries_for_frame(
     frame: CapturedFrame,
     manual_entries: list[dict],
@@ -292,6 +320,7 @@ def _cmd_analyze(
     manual_entries = load_local_manual_boxes(manual_boxes_path)
     resolved_spz_path = session_pot_zones_path or (output_dir / "session_pot_zones.json")
     session_pot_zones = load_local_session_pot_zones(resolved_spz_path)
+    override_entries = load_local_detection_overrides(output_dir / "detection_overrides.json")
     sessions: list[SessionDetections] = []
     for frame, auto_dets in zip(frames, predictions, strict=True):
         override_zones = session_pot_zones.get((frame.date, frame.session_time))
@@ -307,7 +336,10 @@ def _cmd_analyze(
             if manual_raw
             else []
         )
-        merged = [*effective_auto, *manual_enriched]
+        frame_overrides = _match_overrides_for_frame(frame, override_entries)
+        merged = apply_detection_overrides(
+            [*effective_auto, *manual_enriched], frame_overrides, frame_cfg
+        )
         seg_url = (
             _render_local_overlay(frame, merged, frame_cfg, output_dir)
             if frame.date == target_date and merged
@@ -392,6 +424,7 @@ def _cmd_recompute_local(
     manual_entries = load_local_manual_boxes(manual_boxes_path)
     resolved_spz_path = session_pot_zones_path or (output_dir / "session_pot_zones.json")
     session_pot_zones = load_local_session_pot_zones(resolved_spz_path)
+    override_entries = load_local_detection_overrides(output_dir / "detection_overrides.json")
     sessions: list[SessionDetections] = []
     manual_total = 0
 
@@ -413,7 +446,10 @@ def _cmd_recompute_local(
             else []
         )
         manual_total += len(manual_enriched)
-        merged = [*auto_dets, *manual_enriched]
+        frame_overrides = _match_overrides_for_frame(frame, override_entries)
+        merged = apply_detection_overrides(
+            [*auto_dets, *manual_enriched], frame_overrides, frame_cfg
+        )
 
         # Hanya masukkan frame yang memang sudah punya deteksi (auto/manual) atau berasal dari target_date
         if not merged and frame.date != target_date and prev is None:

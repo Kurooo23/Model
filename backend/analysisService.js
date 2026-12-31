@@ -12,6 +12,8 @@ const CAPTURES_DIR = path.join(__dirname, 'captures');
 const RESULTS_DIR = path.join(__dirname, 'results');
 const MANUAL_BOXES_FILE = path.join(RESULTS_DIR, 'manual_boxes.json');
 const SESSION_POT_ZONES_FILE = path.join(RESULTS_DIR, 'session_pot_zones.json');
+const DETECTION_OVERRIDES_FILE = path.join(RESULTS_DIR, 'detection_overrides.json');
+const VALID_OVERRIDE_ACTIONS = new Set(['delete', 'not_anomaly', 'mark_anomaly']);
 
 const VARIETY_PRESETS = {
   umum: { ripeRefIndex: 40.0, unripeThresholdIndex: 0.0 },
@@ -210,6 +212,7 @@ function getAnalysis({ date, session = 'all' }) {
   const manualBoxes = getManualBoxes(date);
   const potZones = getPotZones();
   const sessionPotZones = getSessionPotZones(date);
+  const detectionOverrides = getDetectionOverrides(date);
 
   return {
     status,
@@ -224,6 +227,7 @@ function getAnalysis({ date, session = 'all' }) {
     manualBoxes,
     potZones,
     sessionPotZones,
+    detectionOverrides,
     report,
     message,
   };
@@ -401,6 +405,176 @@ async function deleteSessionPotZones({ date, sessionTime }) {
     potZones: getPotZones(),
     sessionPotZones: getSessionPotZones(date),
   };
+}
+
+function readAllDetectionOverrides() {
+  if (!fs.existsSync(DETECTION_OVERRIDES_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(DETECTION_OVERRIDES_FILE, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeAllDetectionOverrides(items) {
+  fs.mkdirSync(RESULTS_DIR, { recursive: true });
+  fs.writeFileSync(DETECTION_OVERRIDES_FILE, JSON.stringify(items, null, 2) + '\n', 'utf8');
+}
+
+function getDetectionOverrides(date) {
+  const all = readAllDetectionOverrides();
+  if (!date) return all;
+  return all.filter((item) => item.date === date);
+}
+
+async function addDetectionOverride({ date, sessionTime, bbox, action, note = '' }) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return { ok: false, status: 'invalid_input', message: 'Tanggal (YYYY-MM-DD) tidak valid.' };
+  }
+  const cleanAction = String(action || '').trim().toLowerCase();
+  if (!VALID_OVERRIDE_ACTIONS.has(cleanAction)) {
+    return {
+      ok: false,
+      status: 'invalid_input',
+      message: 'Aksi koreksi harus salah satu dari: delete, not_anomaly, mark_anomaly.',
+    };
+  }
+  const normalizedBbox = normalizeManualBbox(bbox);
+  if (!normalizedBbox) {
+    return { ok: false, status: 'invalid_input', message: 'Koordinat bbox tidak valid.' };
+  }
+
+  const entry = {
+    id: crypto.randomUUID(),
+    date,
+    sessionTime: typeof sessionTime === 'string' ? sessionTime.trim() : '',
+    bbox: normalizedBbox,
+    action: cleanAction,
+    note: typeof note === 'string' ? note.trim() : '',
+    createdAt: new Date().toISOString(),
+  };
+
+  const all = readAllDetectionOverrides();
+  all.push(entry);
+  writeAllDetectionOverrides(all);
+
+  const recomputed = await recomputeLocalAnalysis(date);
+  return {
+    ...recomputed,
+    detectionOverride: entry,
+  };
+}
+
+async function deleteDetectionOverride({ id, date }) {
+  if (typeof id !== 'string' || !id.trim()) {
+    return { ok: false, status: 'invalid_input', message: 'ID koreksi wajib diisi.' };
+  }
+  const all = readAllDetectionOverrides();
+  const target = all.find((item) => item.id === id);
+  if (!target) {
+    return { ok: false, status: 'not_found', message: 'Koreksi deteksi tidak ditemukan.' };
+  }
+  writeAllDetectionOverrides(all.filter((item) => item.id !== id));
+  const resolvedDate =
+    typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : target.date;
+  const recomputed = await recomputeLocalAnalysis(resolvedDate);
+  return {
+    ...recomputed,
+    deletedId: id,
+  };
+}
+
+function readSupabaseUrlFromFrontendEnv() {
+  const frontendEnv = path.join(ROOT_DIR, 'frontend', '.env');
+  if (!fs.existsSync(frontendEnv)) return '';
+  try {
+    const lines = fs.readFileSync(frontendEnv, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+      const m = /^\s*VITE_SUPABASE_URL\s*=\s*(.+)\s*$/.exec(line);
+      if (m) return m[1].trim().replace(/^['"]|['"]$/g, '');
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function syncSupabaseAnalysis({ date, allDates = false }) {
+  return new Promise((resolve) => {
+    const worker = findPythonWorker();
+    if (!worker.ready) {
+      return resolve({
+        ok: false,
+        status: 'analyzer_not_ready',
+        message: workerNotReadyMessage(worker.reason),
+      });
+    }
+
+    const supabaseUrl = (process.env.SUPABASE_URL || readSupabaseUrlFromFrontendEnv() || '').trim();
+    const supabaseKey = (
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_KEY ||
+      ''
+    ).trim();
+
+    if (!supabaseUrl || !supabaseKey) {
+      return resolve({
+        ok: false,
+        status: 'missing_credentials',
+        message:
+          'SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY belum diisi di backend/.env. Tambahkan keduanya di backend/.env agar tombol Sync di web bisa langsung menghitung ulang Supabase dalam hitungan detik.',
+      });
+    }
+
+    const configPath = getConfigPath();
+    const args = [worker.scriptPath, 'sync-manual'];
+    if (configPath) args.push('--config', configPath);
+    if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      args.push('--date', date);
+    }
+    if (allDates) {
+      args.push('--all-dates');
+    }
+
+    const proc = spawn(worker.pythonExe, args, {
+      cwd: ANALYZER_DIR,
+      env: {
+        ...process.env,
+        SUPABASE_URL: supabaseUrl,
+        SUPABASE_SERVICE_ROLE_KEY: supabaseKey,
+      },
+    });
+
+    let stdout = '';
+    let stderr = '';
+    proc.stdout.on('data', (chunk) => (stdout += chunk));
+    proc.stderr.on('data', (chunk) => (stderr += chunk));
+
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        return resolve({
+          ok: false,
+          status: 'error',
+          message: stderr.trim() || stdout.trim() || `Sync Supabase gagal (kode ${code}).`,
+        });
+      }
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        return resolve({ ok: true, ...parsed });
+      } catch {
+        return resolve({ ok: true, status: 'ok', message: 'Sync Supabase selesai.' });
+      }
+    });
+
+    proc.on('error', (err) => {
+      resolve({
+        ok: false,
+        status: 'error',
+        message: `Gagal menjalankan worker Python sync-manual: ${err.message}`,
+      });
+    });
+  });
 }
 
 function readAllManualBoxes() {
@@ -640,6 +814,10 @@ module.exports = {
   getSessionPotZones,
   savePotZones,
   deleteSessionPotZones,
+  getDetectionOverrides,
+  addDetectionOverride,
+  deleteDetectionOverride,
+  syncSupabaseAnalysis,
   scanCapturedSessions,
   CAPTURES_DIR,
   RESULTS_DIR,

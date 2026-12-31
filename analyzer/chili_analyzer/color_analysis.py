@@ -453,7 +453,11 @@ def render_grabcut_overlay(
             morph_kernel_size=config.morph_kernel_size,
         )
         color_res = _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config, bbox=det.bbox)
-        stage_color = STAGE_COLORS_BGR.get(color_res.stage, (0, 255, 0))
+        use_det_state = det.class_name in STAGE_COLORS_BGR
+        eff_stage = det.class_name if use_det_state else color_res.stage
+        eff_anomaly = det.is_anomaly if use_det_state else color_res.is_anomaly
+        eff_im = det.maturity_index if use_det_state else color_res.maturity_index
+        stage_color = STAGE_COLORS_BGR.get(eff_stage, (0, 255, 0))
 
         cx1, cy1, cx2, cy2 = detail.crop_box_px
         roi_slice = overlay[cy1:cy2, cx1:cx2]
@@ -477,8 +481,8 @@ def render_grabcut_overlay(
         tag = f"#{idx}[M]" if det.source == "manual" else f"#{idx}"
         label = (
             f"{tag} Anomali"
-            if color_res.is_anomaly
-            else f"{tag} {color_res.stage} (Im={color_res.maturity_index:.1f})"
+            if eff_anomaly
+            else f"{tag} {eff_stage} (Im={eff_im:.1f})"
         )
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
         ly1 = max(0, by1 - th - 8)
@@ -559,3 +563,126 @@ def enrich_detections_with_grabcut(
         )
 
     return enriched
+
+
+def apply_detection_overrides(
+    detections: list[RawDetection],
+    overrides: list[dict],
+    config: AnalyzerConfig,
+) -> list[RawDetection]:
+    """Menerapkan koreksi manual pengguna pada deteksi otomatis/manual:
+    - 'delete'       : menghapus kotak deteksi (false positive, mis. kayu/kabel)
+    - 'not_anomaly'  : memaksa buah bukan Anomali dan mengklasifikasikan ulang dari nilai Im
+    - 'mark_anomaly' : menandai buah sebagai Anomali secara manual
+    """
+    if not detections or not overrides:
+        return detections
+
+    parsed_overrides: list[tuple[BoundingBox, str]] = []
+    for ov in overrides:
+        if not isinstance(ov, dict):
+            continue
+        action = str(ov.get("action") or "").strip().lower()
+        if action not in {"delete", "not_anomaly", "mark_anomaly"}:
+            continue
+        bbox_raw = ov.get("bbox")
+        try:
+            if isinstance(bbox_raw, dict):
+                ov_box = BoundingBox(
+                    x1=float(bbox_raw["x1"]),
+                    y1=float(bbox_raw["y1"]),
+                    x2=float(bbox_raw["x2"]),
+                    y2=float(bbox_raw["y2"]),
+                )
+            else:
+                ov_box = BoundingBox(
+                    x1=float(ov["bbox_x1"]),
+                    y1=float(ov["bbox_y1"]),
+                    x2=float(ov["bbox_x2"]),
+                    y2=float(ov["bbox_y2"]),
+                )
+            if ov_box.x2 <= ov_box.x1 or ov_box.y2 <= ov_box.y1:
+                continue
+            parsed_overrides.append((ov_box, action))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    if not parsed_overrides:
+        return detections
+
+    result: list[RawDetection] = []
+    for det in detections:
+        matched_action: str | None = None
+        best_score = -1.0
+        dcx, dcy = det.bbox.centroid()
+        for ov_box, action in parsed_overrides:
+            iou = det.bbox.iou(ov_box)
+            ocx, ocy = ov_box.centroid()
+            dist = ((dcx - ocx) ** 2 + (dcy - ocy) ** 2) ** 0.5
+            if iou >= 0.40 or dist <= 0.025:
+                # Beri prioritas pada override dengan IoU tertinggi (atau urutan terbaru bila sama)
+                score = iou if iou >= 0.40 else (0.39 - dist)
+                if score >= best_score:
+                    best_score = score
+                    matched_action = action
+
+        if matched_action == "delete":
+            continue
+
+        if matched_action == "not_anomaly":
+            pot_zone = config.resolve_pot_zone(det.bbox.centroid()[0])
+            unripe_thr = (
+                pot_zone.unripe_threshold_index
+                if pot_zone is not None
+                else config.unripe_threshold_index
+            )
+            stage_id, stage_name = classify_maturity_stage(
+                maturity_index=det.maturity_index,
+                is_anomaly=False,
+                unripe_threshold_index=unripe_thr,
+                harvest_target_index=config.harvest_target_index,
+            )
+            result.append(
+                RawDetection(
+                    class_id=stage_id,
+                    class_name=stage_name,
+                    maturity_index=det.maturity_index,
+                    raw_maturity_index=det.raw_maturity_index,
+                    confidence=det.confidence,
+                    bbox=det.bbox,
+                    is_anomaly=False,
+                    l_star_avg=det.l_star_avg,
+                    a_star_avg=det.a_star_avg,
+                    b_star_avg=det.b_star_avg,
+                    pot_id=det.pot_id,
+                    variety=det.variety,
+                    source=det.source,
+                    manual_id=det.manual_id,
+                )
+            )
+            continue
+
+        if matched_action == "mark_anomaly":
+            result.append(
+                RawDetection(
+                    class_id=3,
+                    class_name="Anomali",
+                    maturity_index=det.maturity_index,
+                    raw_maturity_index=det.raw_maturity_index,
+                    confidence=det.confidence,
+                    bbox=det.bbox,
+                    is_anomaly=True,
+                    l_star_avg=det.l_star_avg,
+                    a_star_avg=det.a_star_avg,
+                    b_star_avg=det.b_star_avg,
+                    pot_id=det.pot_id,
+                    variety=det.variety,
+                    source=det.source,
+                    manual_id=det.manual_id,
+                )
+            )
+            continue
+
+        result.append(det)
+
+    return result

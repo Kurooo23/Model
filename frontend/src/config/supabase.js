@@ -69,32 +69,38 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
     throw new Error('Supabase belum dikonfigurasi')
   }
 
-  const [sessionsRes, reportRes, manualRes, potZonesRes, sessionPotZonesRes] = await Promise.all([
-    supabase
-      .from('capture_sessions')
-      .select('id, capture_date, session_time, captured_at, image_url, total_detections, inference_ms, fps, source')
-      .eq('capture_date', date)
-      .order('session_time', { ascending: true }),
-    supabase
-      .from('daily_reports')
-      .select('target_date, total_sessions, total_tracks, average_rate_per_day, report_json, updated_at')
-      .eq('target_date', date)
-      .maybeSingle(),
-    supabase
-      .from('manual_boxes')
-      .select('id, capture_date, session_time, bbox_x1, bbox_y1, bbox_x2, bbox_y2, note, created_at')
-      .eq('capture_date', date)
-      .order('created_at', { ascending: true }),
-    supabase
-      .from('pot_zones')
-      .select('id, variety, x_min, x_max, ripe_ref_index, unripe_threshold_index')
-      .order('x_min', { ascending: true }),
-    supabase
-      .from('session_pot_zones')
-      .select('capture_date, session_time, pot_id, variety, x_min, x_max, ripe_ref_index, unripe_threshold_index')
-      .eq('capture_date', date)
-      .order('x_min', { ascending: true }),
-  ])
+  const [sessionsRes, reportRes, manualRes, potZonesRes, sessionPotZonesRes, overridesRes] =
+    await Promise.all([
+      supabase
+        .from('capture_sessions')
+        .select('id, capture_date, session_time, captured_at, image_url, total_detections, inference_ms, fps, source')
+        .eq('capture_date', date)
+        .order('session_time', { ascending: true }),
+      supabase
+        .from('daily_reports')
+        .select('target_date, total_sessions, total_tracks, average_rate_per_day, report_json, updated_at')
+        .eq('target_date', date)
+        .maybeSingle(),
+      supabase
+        .from('manual_boxes')
+        .select('id, capture_date, session_time, bbox_x1, bbox_y1, bbox_x2, bbox_y2, note, created_at')
+        .eq('capture_date', date)
+        .order('created_at', { ascending: true }),
+      supabase
+        .from('pot_zones')
+        .select('id, variety, x_min, x_max, ripe_ref_index, unripe_threshold_index')
+        .order('x_min', { ascending: true }),
+      supabase
+        .from('session_pot_zones')
+        .select('capture_date, session_time, pot_id, variety, x_min, x_max, ripe_ref_index, unripe_threshold_index')
+        .eq('capture_date', date)
+        .order('x_min', { ascending: true }),
+      supabase
+        .from('detection_overrides')
+        .select('id, capture_date, session_time, bbox_x1, bbox_y1, bbox_x2, bbox_y2, action, note, created_at')
+        .eq('capture_date', date)
+        .order('created_at', { ascending: true }),
+    ])
 
   if (sessionsRes.error) {
     throw new Error(sessionsRes.error.message)
@@ -169,6 +175,24 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
     }
   }
 
+  const detectionOverridesTableReady = !overridesRes.error
+  const detectionOverrides = detectionOverridesTableReady
+    ? (overridesRes.data || []).map((row) => ({
+        id: row.id,
+        date: row.capture_date,
+        sessionTime: row.session_time,
+        bbox: {
+          x1: Number(row.bbox_x1),
+          y1: Number(row.bbox_y1),
+          x2: Number(row.bbox_x2),
+          y2: Number(row.bbox_y2),
+        },
+        action: String(row.action || ''),
+        note: row.note || '',
+        createdAt: row.created_at,
+      }))
+    : []
+
   const capturedSessions = (sessionsRes.data || []).map((row) => ({
     id: row.id,
     sessionTime: row.session_time,
@@ -195,10 +219,12 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
       manualBoxesTableReady,
       potZonesTableReady,
       sessionPotZonesTableReady,
+      detectionOverridesTableReady,
       capturedSessions,
       manualBoxes,
       potZones,
       sessionPotZones,
+      detectionOverrides,
       report,
       message: `Menampilkan hasil analisis RT-DETR dari Supabase untuk tanggal ${date}.`,
     }
@@ -214,10 +240,12 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
     manualBoxesTableReady,
     potZonesTableReady,
     sessionPotZonesTableReady,
+    detectionOverridesTableReady,
     capturedSessions,
     manualBoxes,
     potZones,
     sessionPotZones,
+    detectionOverrides,
     report: null,
     message: `Belum ada data analisis RT-DETR di Supabase untuk tanggal ${date}. Data akan otomatis masuk saat GitHub Actions Runner selesai berjalan.`,
   }
@@ -345,6 +373,58 @@ export async function deleteSupabaseManualBox(id) {
   return { ok: true, deletedId: id }
 }
 
+export async function addSupabaseDetectionOverride({ date, sessionTime, bbox, action, note = '' }) {
+  if (!supabase) {
+    throw new Error('Supabase belum dikonfigurasi')
+  }
+
+  const { data, error } = await supabase
+    .from('detection_overrides')
+    .insert({
+      capture_date: date,
+      session_time: sessionTime,
+      bbox_x1: bbox.x1,
+      bbox_y1: bbox.y1,
+      bbox_x2: bbox.x2,
+      bbox_y2: bbox.y2,
+      action,
+      note: note || null,
+    })
+    .select('id, capture_date, session_time, bbox_x1, bbox_y1, bbox_x2, bbox_y2, action, note, created_at')
+    .single()
+
+  if (error) {
+    throw new Error(error.message)
+  }
+
+  return {
+    id: data.id,
+    date: data.capture_date,
+    sessionTime: data.session_time,
+    bbox: {
+      x1: Number(data.bbox_x1),
+      y1: Number(data.bbox_y1),
+      x2: Number(data.bbox_x2),
+      y2: Number(data.bbox_y2),
+    },
+    action: data.action,
+    note: data.note || '',
+    createdAt: data.created_at,
+  }
+}
+
+export async function deleteSupabaseDetectionOverride(id) {
+  if (!supabase) {
+    throw new Error('Supabase belum dikonfigurasi')
+  }
+
+  const { error } = await supabase.from('detection_overrides').delete().eq('id', id)
+  if (error) {
+    throw new Error(error.message)
+  }
+  return { ok: true, deletedId: id }
+}
+
 export function subscribeSupabaseAnalysis(onChange) {
   if (!supabase) return () => {}
 
@@ -373,6 +453,11 @@ export function subscribeSupabaseAnalysis(onChange) {
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'session_pot_zones' },
+      () => onChange(),
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'detection_overrides' },
       () => onChange(),
     )
     .subscribe()
