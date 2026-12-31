@@ -419,11 +419,25 @@ function handleBoxClick(item) {
 async function applyBoxOverride(item, action) {
   const sess = activeVisualSession.value
   if (!sess || !item?.bbox || isSavingOverride.value) return
+
+  // Cegah duplikat koreksi identik pada kotak yang sama
+  const existingSame = sessionOverrides.value.find(
+    (ov) => ov.action === action && computeBoxIou(item.bbox, ov.bbox) >= 0.4,
+  )
+  if (existingSame) {
+    selectedBox.value = null
+    manualBoxFeedback.value = {
+      tone: 'info',
+      message: `Koreksi "${formatOverrideAction(action)}" untuk kotak ini sudah tercatat. Klik "↻ Sync & Hitung Ulang" untuk menyegarkan.`,
+    }
+    return
+  }
+
   isSavingOverride.value = true
   manualBoxFeedback.value = {
     tone: 'info',
     message: isSupabaseEnabled
-      ? `Menyimpan koreksi (${formatOverrideAction(action)}) ke Supabase...`
+      ? `Menyimpan koreksi (${formatOverrideAction(action)}) ke Supabase & menyinkronkan...`
       : `Menyimpan koreksi (${formatOverrideAction(action)}) & menghitung ulang...`,
   }
 
@@ -437,11 +451,8 @@ async function applyBoxOverride(item, action) {
         note: `${item.trackId || ''} (${action})`.trim(),
       })
       selectedBox.value = null
-      await fetchAnalysisData()
-      manualBoxFeedback.value = {
-        tone: 'ok',
-        message: `Koreksi "${formatOverrideAction(action)}" tersimpan di Supabase. Klik tombol "↻ Sync & Hitung Ulang" di atas untuk memperbarui hasil GrabCut.`,
-      }
+      isSavingOverride.value = false
+      await triggerSupabaseSync(false)
       return
     }
 
@@ -1453,8 +1464,9 @@ onBeforeUnmount(() => {
                 :x2="zone.xMin * 1000"
                 y2="1000"
                 stroke="rgba(255, 255, 255, 0.55)"
-                stroke-width="2"
-                stroke-dasharray="10 8"
+                stroke-width="1.5"
+                stroke-dasharray="8 6"
+                vector-effect="non-scaling-stroke"
               />
             </g>
             <rect
@@ -1472,9 +1484,10 @@ onBeforeUnmount(() => {
                     : stageStrokeColor(item.stage, item.isAnomaly, item.pendingSync)
               "
               :stroke-dasharray="
-                item.isManual || item.pendingOverrideAction === 'delete' ? '8 4' : undefined
+                item.isManual || item.pendingOverrideAction === 'delete' ? '6 4' : undefined
               "
-              :stroke-width="selectedBox?.key === item.key ? 5 : 3"
+              :stroke-width="selectedBox?.key === item.key ? 2.5 : 1.5"
+              vector-effect="non-scaling-stroke"
               :fill="selectedBox?.key === item.key ? 'rgba(56, 189, 248, 0.16)' : 'transparent'"
               class="visual-stage__box"
               :class="{ 'visual-stage__box--disabled': isDrawingMode }"
@@ -1490,8 +1503,9 @@ onBeforeUnmount(() => {
               :width="Math.max(2, (draftRect.x2 - draftRect.x1) * 1000)"
               :height="Math.max(2, (draftRect.y2 - draftRect.y1) * 1000)"
               stroke="#06b6d4"
-              stroke-dasharray="6 4"
-              stroke-width="3"
+              stroke-dasharray="5 3"
+              stroke-width="1.5"
+              vector-effect="non-scaling-stroke"
               fill="rgba(6, 182, 212, 0.18)"
             />
           </svg>
@@ -1622,12 +1636,18 @@ onBeforeUnmount(() => {
 
         <div v-if="sessionOverrides.length" class="manual-chips">
           <p class="manual-chips__label">
-            Koreksi Deteksi pada Sesi Ini ({{ sessionOverrides.length }}):
+            Riwayat Koreksi Deteksi Sesi Ini ({{ sessionOverrides.length }}):
           </p>
           <div class="manual-chips__list">
             <div v-for="ov in sessionOverrides" :key="ov.id" class="manual-chip">
               <span class="mono">{{ formatOverrideAction(ov.action) }}</span>
-              <span v-if="ov.note" class="manual-chip__meta">{{ ov.note }}</span>
+              <span class="manual-chip__meta">
+                {{
+                  ov.action === 'delete' && !overlayBoxes.some((b) => computeBoxIou(b.bbox, ov.bbox) >= 0.4)
+                    ? '✓ Sudah dihapus'
+                    : ov.note || 'Tersimpan'
+                }}
+              </span>
               <button
                 type="button"
                 class="manual-chip__del"
