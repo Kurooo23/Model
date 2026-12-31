@@ -485,13 +485,13 @@ async function deleteDetectionOverride({ id, date }) {
   };
 }
 
-function readSupabaseUrlFromFrontendEnv() {
-  const frontendEnv = path.join(ROOT_DIR, 'frontend', '.env');
-  if (!fs.existsSync(frontendEnv)) return '';
+function readEnvKeyFromFile(envPath, keyName) {
+  if (!fs.existsSync(envPath)) return '';
   try {
-    const lines = fs.readFileSync(frontendEnv, 'utf8').split(/\r?\n/);
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    const regex = new RegExp(`^\\s*${keyName}\\s*=\\s*(.+)\\s*$`);
     for (const line of lines) {
-      const m = /^\s*VITE_SUPABASE_URL\s*=\s*(.+)\s*$/.exec(line);
+      const m = regex.exec(line);
       if (m) return m[1].trim().replace(/^['"]|['"]$/g, '');
     }
   } catch {
@@ -511,10 +511,21 @@ function syncSupabaseAnalysis({ date, allDates = false }) {
       });
     }
 
-    const supabaseUrl = (process.env.SUPABASE_URL || readSupabaseUrlFromFrontendEnv() || '').trim();
+    const backendEnv = path.join(__dirname, '.env');
+    const frontendEnv = path.join(ROOT_DIR, 'frontend', '.env');
+    const supabaseUrl = (
+      process.env.SUPABASE_URL ||
+      readEnvKeyFromFile(backendEnv, 'SUPABASE_URL') ||
+      readEnvKeyFromFile(frontendEnv, 'VITE_SUPABASE_URL') ||
+      ''
+    ).trim();
     const supabaseKey = (
       process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_ROLE_KEY ||
       process.env.SUPABASE_KEY ||
+      readEnvKeyFromFile(backendEnv, 'SUPABASE_SERVICE_ROLE_KEY') ||
+      readEnvKeyFromFile(backendEnv, 'SUPABASE_ROLE_KEY') ||
+      readEnvKeyFromFile(backendEnv, 'SUPABASE_KEY') ||
       ''
     ).trim();
 
