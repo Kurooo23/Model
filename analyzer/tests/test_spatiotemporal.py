@@ -718,3 +718,27 @@ def test_detection_overrides_delete_and_toggle_anomaly():
     assert updated[1].is_anomaly is True
     assert updated[1].class_name == "Anomali"
     assert updated[1].class_id == 3
+
+
+def test_dedupe_auto_against_manual_prevents_manual_box_duplication():
+    from chili_analyzer.cloud_worker import _dedupe_auto_against_manual
+
+    auto_real = _sample_det(0, "Mentah", -12.0, 0.20, 0.30)
+    # Simulasi kotak manual yang sempat ter-load sebagai 'auto' dari chili_observations (2x duplikat)
+    leaked_manual_1 = _sample_det(0, "Mentah", -18.0, 0.70, 0.12)
+    leaked_manual_2 = _sample_det(0, "Mentah", -18.0, 0.70, 0.12)
+    manual_box = RawDetection(
+        class_id=0,
+        class_name="cabai",
+        maturity_index=0.0,
+        confidence=1.0,
+        bbox=BoundingBox(x1=0.70, y1=0.12, x2=0.80, y2=0.27),
+        source="manual",
+        manual_id="m-1",
+    )
+
+    cleaned = _dedupe_auto_against_manual(
+        [auto_real, leaked_manual_1, leaked_manual_2], [manual_box]
+    )
+    assert len(cleaned) == 1
+    assert abs(cleaned[0].bbox.x1 - 0.20) < 1e-6

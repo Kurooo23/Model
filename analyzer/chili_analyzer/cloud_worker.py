@@ -349,6 +349,45 @@ def _manual_rows_to_raw(rows: list[dict]) -> list[RawDetection]:
     return dets
 
 
+def _dedupe_auto_against_manual(
+    auto_dets: list[RawDetection],
+    manual_raw: list[RawDetection],
+) -> list[RawDetection]:
+    """Membuang kotak manual yang pernah ter-load sebagai 'auto' dari chili_observations
+    (IoU >= 0.85 terhadap manual_boxes) serta mencegah duplikat kotak identik (IoU >= 0.92)."""
+    cleaned: list[RawDetection] = []
+    for det in auto_dets:
+        if any(det.bbox.iou(m.bbox) >= 0.85 for m in manual_raw):
+            continue
+        if any(det.bbox.iou(prev.bbox) >= 0.92 for prev in cleaned):
+            continue
+        cleaned.append(det)
+    return cleaned
+
+
+def _load_existing_report_sessions(
+    client,
+    target_date: str,
+) -> dict[tuple[str, str], SessionDetections]:
+    sessions_map: dict[tuple[str, str], SessionDetections] = {}
+    try:
+        rep_resp = (
+            client.table("daily_reports")
+            .select("report_json")
+            .eq("target_date", target_date)
+            .limit(1)
+            .execute()
+        )
+        if rep_resp.data:
+            raw_rep = rep_resp.data[0].get("report_json") or {}
+            for s in raw_rep.get("sessions", []):
+                parsed_s = SessionDetections.from_dict(s)
+                sessions_map[(parsed_s.date, parsed_s.session_time)] = parsed_s
+    except Exception:
+        pass
+    return sessions_map
+
+
 def _load_historical_sessions(
     client,
     target_date: str,
@@ -580,12 +619,14 @@ def run_cloud_pipeline(
         )
         session_id = lookup.data[0]["id"]
 
+    existing_report_sessions = _load_existing_report_sessions(client, resolved_date)
     historical = _load_historical_sessions(client, resolved_date)
-    filtered_history = [
-        s
-        for s in historical
-        if not (s.date == resolved_date and s.session_time == resolved_session_time)
-    ]
+    filtered_history = []
+    for s in historical:
+        if s.date == resolved_date and s.session_time == resolved_session_time:
+            continue
+        preserved = existing_report_sessions.get((s.date, s.session_time))
+        filtered_history.append(preserved if preserved is not None else s)
     current_session = SessionDetections(
         date=resolved_date,
         session_time=resolved_session_time,
@@ -740,22 +781,7 @@ def sync_manual_boxes_supabase(
             "message": f"Belum ada sesi capture di Supabase hingga {resolved_date}.",
         }
 
-    existing_report_sessions: dict[tuple[str, str], SessionDetections] = {}
-    try:
-        rep_resp = (
-            client.table("daily_reports")
-            .select("report_json")
-            .eq("target_date", resolved_date)
-            .limit(1)
-            .execute()
-        )
-        if rep_resp.data:
-            raw_rep = rep_resp.data[0].get("report_json") or {}
-            for s in raw_rep.get("sessions", []):
-                parsed_s = SessionDetections.from_dict(s)
-                existing_report_sessions[(parsed_s.date, parsed_s.session_time)] = parsed_s
-    except Exception:
-        pass
+    existing_report_sessions = _load_existing_report_sessions(client, resolved_date)
 
     historical_fallback = {
         (s.date, s.session_time): s
@@ -796,12 +822,14 @@ def sync_manual_boxes_supabase(
                 s_epoch = epoch_sec
 
             prev_sess = existing_report_sessions.get(key) or historical_fallback.get(key)
-            auto_dets = [
+            raw_auto_dets = [
                 d for d in (prev_sess.detections if prev_sess else []) if d.source != "manual"
             ]
             seg_url = prev_sess.segmented_image_url if prev_sess else None
 
             m_rows = manual_by_key.get(key, [])
+            manual_raw = _manual_rows_to_raw(m_rows) if m_rows else []
+            auto_dets = _dedupe_auto_against_manual(raw_auto_dets, manual_raw)
             manual_enriched: list[RawDetection] = []
             need_rerender = s_date == resolved_date and bool(row.get("image_url"))
 
@@ -813,8 +841,7 @@ def sync_manual_boxes_supabase(
                     if auto_dets
                     else []
                 )
-                if m_rows:
-                    manual_raw = _manual_rows_to_raw(m_rows)
+                if manual_raw:
                     manual_enriched = enrich_detections_with_grabcut(local_img, manual_raw, session_cfg)
                 s_overrides = overrides_by_key.get(key, [])
                 merged_dets = apply_detection_overrides(
