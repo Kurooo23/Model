@@ -60,8 +60,8 @@ export const VARIETY_PRESETS = {
 
 export const DEFAULT_POT_ZONES = [
   { id: 'Pot C', variety: 'umum', xMin: 0.0, xMax: 0.4, ...VARIETY_PRESETS.umum },
-  { id: 'Pot B', variety: 'bara', xMin: 0.4, xMax: 0.78, ...VARIETY_PRESETS.bara },
-  { id: 'Pot A', variety: 'pelita', xMin: 0.78, xMax: 1.0, ...VARIETY_PRESETS.pelita },
+  { id: 'Pot B', variety: 'bara', xMin: 0.4, xMax: 0.77, ...VARIETY_PRESETS.bara },
+  { id: 'Pot A', variety: 'pelita', xMin: 0.77, xMax: 1.0, ...VARIETY_PRESETS.pelita },
 ]
 
 export async function fetchSupabaseAnalysis({ date, session = 'all' }) {

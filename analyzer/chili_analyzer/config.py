@@ -65,8 +65,8 @@ def _default_pot_zones() -> list[PotZone]:
     # Pot C (kiri, Umum/Standar) | Pot B (tengah, Bara) | Pot A (kanan, Pelita)
     return [
         PotZone(id="Pot C", variety="umum", x_min=0.0, x_max=0.40, ripe_ref_index=40.0, unripe_threshold_index=0.0),
-        PotZone(id="Pot B", variety="bara", x_min=0.40, x_max=0.78, ripe_ref_index=35.0, unripe_threshold_index=0.0),
-        PotZone(id="Pot A", variety="pelita", x_min=0.78, x_max=1.0, ripe_ref_index=40.0, unripe_threshold_index=0.0),
+        PotZone(id="Pot B", variety="bara", x_min=0.40, x_max=0.77, ripe_ref_index=35.0, unripe_threshold_index=0.0),
+        PotZone(id="Pot A", variety="pelita", x_min=0.77, x_max=1.0, ripe_ref_index=40.0, unripe_threshold_index=0.0),
     ]
 
 

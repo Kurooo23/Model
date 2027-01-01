@@ -682,8 +682,8 @@ def test_default_pot_zones_match_marked_cba_layout_and_sync_all_dates_flag():
     cfg = AnalyzerConfig()
     assert [(z.id, z.variety, z.x_min, z.x_max) for z in cfg.pot_zones] == [
         ("Pot C", "umum", 0.0, 0.4),
-        ("Pot B", "bara", 0.4, 0.78),
-        ("Pot A", "pelita", 0.78, 1.0),
+        ("Pot B", "bara", 0.4, 0.77),
+        ("Pot A", "pelita", 0.77, 1.0),
     ]
     args = build_parser().parse_args(["sync-manual", "--all-dates", "--date", "2026-12-31"])
     assert args.command == "sync-manual"
