@@ -349,6 +349,25 @@ def _manual_rows_to_raw(rows: list[dict]) -> list[RawDetection]:
     return dets
 
 
+def _select_auto_delete_overrides_for_session(
+    all_override_rows: list[dict],
+    session_date: str,
+    session_time: str,
+) -> list[dict]:
+    """Mewariskan (carry-forward) koreksi 'delete' untuk deteksi otomatis (false positive)
+    dari sesi sebelumnya ke sesi berikutnya pada kamera tetap, sehingga salah deteksi
+    yang sudah dihapus di pagi/siang tidak muncul lagi di sore/besok dan tidak memutus ID tracking."""
+    out: list[dict] = []
+    for row in all_override_rows:
+        if str(row.get("action") or "").strip().lower() != "delete":
+            continue
+        r_date = str(row.get("capture_date") or "")
+        r_time = str(row.get("session_time") or "")
+        if r_date and (r_date, r_time) <= (session_date, session_time):
+            out.append(row)
+    return out
+
+
 def _select_manual_raw_for_session(
     all_manual_rows: list[dict],
     session_date: str,
@@ -523,6 +542,46 @@ def _try_import_psutil():
     return psutil
 
 
+def _wita_slot_name(hhmm: str) -> str | None:
+    """Memetakan jam WITA (HH:MM) ke slot Proposal TA: pagi (07-10), siang (11-14), sore (15-18).
+    Mengembalikan None jika di luar jam pencahayaan alami (malam hari)."""
+    try:
+        hour = int(str(hhmm).split(":", 1)[0])
+    except (ValueError, IndexError):
+        return None
+    if 7 <= hour <= 10:
+        return "pagi"
+    if 11 <= hour <= 14:
+        return "siang"
+    if 15 <= hour <= 18:
+        return "sore"
+    return None
+
+
+def _should_skip_scheduled_run(client, resolved_date: str, resolved_session_time: str) -> str | None:
+    """Mencegah cron GitHub Actions yang telat merekam malam hari atau mendobel slot sesi yang sudah ada."""
+    slot = _wita_slot_name(resolved_session_time)
+    if slot is None:
+        return f"Dilewati: cron telat masuk pada jam malam ({resolved_session_time} WITA, di luar 07:00-18:59 WITA)."
+    try:
+        resp = (
+            client.table("capture_sessions")
+            .select("session_time, source")
+            .eq("capture_date", resolved_date)
+            .execute()
+        )
+        for row in resp.data or []:
+            existing_time = str(row.get("session_time") or "")
+            if _wita_slot_name(existing_time) == slot:
+                return (
+                    f"Dilewati: slot {slot} tanggal {resolved_date} sudah terisi sesi "
+                    f"{existing_time} ({row.get('source') or 'unknown'})."
+                )
+    except Exception:
+        pass
+    return None
+
+
 def run_cloud_pipeline(
     config: AnalyzerConfig,
     model_path: Path,
@@ -550,6 +609,17 @@ def run_cloud_pipeline(
     now = now_wita()
     resolved_date = target_date or now.strftime("%Y-%m-%d")
     resolved_session_time = session_time or now.strftime("%H:%M")
+
+    if source == "scheduled" and image_path is None:
+        skip_reason = _should_skip_scheduled_run(client, resolved_date, resolved_session_time)
+        if skip_reason:
+            return {
+                "ok": True,
+                "status": "skipped",
+                "date": resolved_date,
+                "sessionTime": resolved_session_time,
+                "reason": skip_reason,
+            }
     session_pot_zones = _load_session_pot_zones_supabase(client, resolved_date)
     if (resolved_date, resolved_session_time) in session_pot_zones:
         config = config.with_pot_zones(session_pot_zones[(resolved_date, resolved_session_time)])
@@ -590,6 +660,16 @@ def run_cloud_pipeline(
         auto_detections = engine.predict(frame_path)
         elapsed_sec = max(time.perf_counter() - t0, 1e-6)
 
+        all_override_rows = _load_detection_overrides_supabase(client, resolved_date)
+        auto_delete_overrides = _select_auto_delete_overrides_for_session(
+            all_override_rows, resolved_date, resolved_session_time
+        )
+        # Hapus dulu false-positive RT-DETR yang pernah dihapus di sesi sebelumnya
+        # sebelum memilih kotak manual warisan agar tidak memblokir kotak manual atau bikin ID baru
+        auto_detections = apply_detection_overrides(
+            auto_detections, auto_delete_overrides, config
+        )
+
         # Gabungkan kotak manual sesi ini + warisan dari sesi sebelumnya (jika tidak overlap RT-DETR)
         all_manual_rows = _load_manual_boxes_supabase(client, resolved_date)
         manual_raw = _select_manual_raw_for_session(
@@ -602,7 +682,7 @@ def run_cloud_pipeline(
         )
         session_overrides = [
             r
-            for r in _load_detection_overrides_supabase(client, resolved_date)
+            for r in all_override_rows
             if str(r.get("capture_date")) == resolved_date
             and str(r.get("session_time")) == resolved_session_time
         ]
@@ -901,6 +981,7 @@ def sync_manual_boxes_supabase(
             seg_url = prev_sess.segmented_image_url if prev_sess else None
 
             # Bersihkan dulu auto_dets dari bekas kotak manual yang pernah ter-load sebagai 'auto'
+            # DAN terapkan warisan 'delete' false-positive sebelum memilih kotak manual warisan
             all_manual_candidates = _manual_rows_to_raw(
                 [
                     r
@@ -909,6 +990,10 @@ def sync_manual_boxes_supabase(
                 ]
             )
             auto_dets = _dedupe_auto_against_manual(raw_auto_dets, all_manual_candidates)
+            auto_delete_overrides = _select_auto_delete_overrides_for_session(
+                override_rows, s_date, s_time
+            )
+            auto_dets = apply_detection_overrides(auto_dets, auto_delete_overrides, session_cfg)
             manual_raw = _select_manual_raw_for_session(manual_rows, s_date, s_time, auto_dets)
             manual_enriched: list[RawDetection] = []
             need_rerender = s_date == resolved_date and bool(row.get("image_url"))

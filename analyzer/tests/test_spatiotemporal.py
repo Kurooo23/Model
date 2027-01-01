@@ -773,3 +773,25 @@ def test_select_manual_raw_carries_forward_earlier_manual_boxes_unless_rtdetr_de
 
     selected = _select_manual_raw_for_session(all_rows, "2027-01-01", "13:13", auto_1313)
     assert [d.manual_id for d in selected] == ["m-keep"]
+
+
+def test_delete_overrides_carry_forward_to_suppress_false_positives_in_later_sessions():
+    from chili_analyzer.cloud_worker import _select_auto_delete_overrides_for_session
+
+    overrides = [
+        {"capture_date": "2027-01-01", "session_time": "13:13", "action": "delete", "bbox_x1": 0.33, "bbox_y1": 0.04, "bbox_x2": 0.34, "bbox_y2": 0.08},
+        {"capture_date": "2027-01-01", "session_time": "13:13", "action": "not_anomaly", "bbox_x1": 0.80, "bbox_y1": 0.30, "bbox_x2": 0.82, "bbox_y2": 0.35},
+    ]
+    carried = _select_auto_delete_overrides_for_session(overrides, "2027-01-01", "17:12")
+    assert len(carried) == 1
+    assert carried[0]["action"] == "delete"
+    # Pastikan warisan lintas hari juga aktif untuk besok pagi (2027-01-02 08:00)
+    carried_next_day = _select_auto_delete_overrides_for_session(overrides, "2027-01-02", "08:00")
+    assert len(carried_next_day) == 1
+
+    from chili_analyzer.cloud_worker import _wita_slot_name
+
+    assert _wita_slot_name("08:09") == "pagi"
+    assert _wita_slot_name("13:13") == "siang"
+    assert _wita_slot_name("17:12") == "sore"
+    assert _wita_slot_name("20:52") is None

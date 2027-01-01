@@ -186,18 +186,23 @@ def load_local_detection_overrides(overrides_path: Path | None) -> list[dict]:
 def _match_overrides_for_frame(
     frame: CapturedFrame,
     overrides: list[dict],
-) -> list[dict]:
-    matched: list[dict] = []
+) -> tuple[list[dict], list[dict]]:
+    """Mengembalikan (auto_delete_overrides_carried_forward, exact_session_overrides)."""
+    auto_deletes: list[dict] = []
+    exact_session: list[dict] = []
     for entry in overrides:
         if not isinstance(entry, dict):
             continue
-        if str(entry.get("date") or "") != frame.date:
+        e_date = str(entry.get("date") or "")
+        e_time = str(entry.get("sessionTime") or "").strip()
+        action = str(entry.get("action") or "").strip().lower()
+        if not e_date:
             continue
-        s_time = str(entry.get("sessionTime") or "").strip()
-        if s_time and s_time != frame.session_time:
-            continue
-        matched.append(entry)
-    return matched
+        if e_date == frame.date and (not e_time or e_time == frame.session_time):
+            exact_session.append(entry)
+        if action == "delete" and (e_date, e_time) <= (frame.date, frame.session_time):
+            auto_deletes.append(entry)
+    return auto_deletes, exact_session
 
 
 def _match_manual_entries_for_frame(
@@ -341,13 +346,14 @@ def _cmd_analyze(
             if override_zones and auto_dets and frame.path.exists()
             else auto_dets
         )
+        auto_deletes, frame_overrides = _match_overrides_for_frame(frame, override_entries)
+        effective_auto = apply_detection_overrides(effective_auto, auto_deletes, frame_cfg)
         manual_raw = _match_manual_entries_for_frame(frame, manual_entries, effective_auto)
         manual_enriched = (
             enrich_detections_with_grabcut(frame.path, manual_raw, frame_cfg)
             if manual_raw
             else []
         )
-        frame_overrides = _match_overrides_for_frame(frame, override_entries)
         merged = apply_detection_overrides(
             [*effective_auto, *manual_enriched], frame_overrides, frame_cfg
         )
@@ -444,6 +450,8 @@ def _cmd_recompute_local(
         frame_cfg = config.with_pot_zones(override_zones) if override_zones else config
         prev = existing_by_path.get(frame.relative_path)
         prev_auto_dets = [d for d in (prev.detections if prev else []) if d.source != "manual"]
+        auto_deletes, frame_overrides = _match_overrides_for_frame(frame, override_entries)
+        prev_auto_dets = apply_detection_overrides(prev_auto_dets, auto_deletes, frame_cfg)
         manual_raw = _match_manual_entries_for_frame(frame, manual_entries, prev_auto_dets)
         # Hitung ulang GrabCut + normalisasi varietas pot pada sesi tanggal target
         # agar perubahan varietas/batas Pot A/B/C per sesi (Bara / Pelita / Juwita) langsung berlaku ke semua buah
@@ -457,7 +465,6 @@ def _cmd_recompute_local(
             else []
         )
         manual_total += len(manual_enriched)
-        frame_overrides = _match_overrides_for_frame(frame, override_entries)
         merged = apply_detection_overrides(
             [*auto_dets, *manual_enriched], frame_overrides, frame_cfg
         )
