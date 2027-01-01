@@ -425,6 +425,7 @@ def render_grabcut_overlay(
     config: AnalyzerConfig,
     output_path: Path,
     debug_dir: Path | None = None,
+    precomputed_details: dict[int, GrabCutSegmentDetail] | None = None,
 ) -> Path:
     """Merender foto full-frame dengan kontur hasil GrabCut + label kematangan tiap buah."""
     cv2 = _import_cv2()
@@ -445,18 +446,30 @@ def render_grabcut_overlay(
         cv2.polylines(overlay, [pts], isClosed=True, color=(255, 220, 40), thickness=2)
 
     for idx, det in enumerate(detections, start=1):
-        detail = segment_chili_grabcut_detailed(
-            balanced_bgr,
-            det.bbox,
-            margin_ratio=config.grabcut_margin_ratio,
-            iter_count=config.grabcut_iterations,
-            morph_kernel_size=config.morph_kernel_size,
+        detail = (
+            precomputed_details.get(id(det))
+            if precomputed_details is not None
+            else None
         )
-        color_res = _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config, bbox=det.bbox)
+        if detail is None:
+            detail = segment_chili_grabcut_detailed(
+                balanced_bgr,
+                det.bbox,
+                margin_ratio=config.grabcut_margin_ratio,
+                iter_count=config.grabcut_iterations,
+                morph_kernel_size=config.morph_kernel_size,
+            )
         use_det_state = det.class_name in STAGE_COLORS_BGR
-        eff_stage = det.class_name if use_det_state else color_res.stage
-        eff_anomaly = det.is_anomaly if use_det_state else color_res.is_anomaly
-        eff_im = det.maturity_index if use_det_state else color_res.maturity_index
+        if use_det_state and debug_dir is None:
+            color_res = None
+            eff_stage = det.class_name
+            eff_anomaly = det.is_anomaly
+            eff_im = det.maturity_index
+        else:
+            color_res = _evaluate_masked_lab(detail.crop_bgr, detail.fg_mask, config, bbox=det.bbox)
+            eff_stage = det.class_name if use_det_state else color_res.stage
+            eff_anomaly = det.is_anomaly if use_det_state else color_res.is_anomaly
+            eff_im = det.maturity_index if use_det_state else color_res.maturity_index
         stage_color = STAGE_COLORS_BGR.get(eff_stage, (0, 255, 0))
 
         cx1, cy1, cx2, cy2 = detail.crop_box_px
@@ -515,8 +528,11 @@ def enrich_detections_with_grabcut(
     detections: list[RawDetection],
     config: AnalyzerConfig,
     debug_dir: Path | None = None,
+    detail_cache: dict[int, GrabCutSegmentDetail] | None = None,
 ) -> list[RawDetection]:
-    """Menjalankan Auto White Balance + GrabCut + Morfologi + CIE L*a*b* pada setiap bbox."""
+    """Menjalankan Auto White Balance + GrabCut + Morfologi + CIE L*a*b* pada setiap bbox.
+    Jika detail_cache diberikan, masker GrabCut tiap deteksi disimpan untuk dipakai ulang
+    oleh render_grabcut_overlay (menghilangkan GrabCut ganda sehingga 2x lebih cepat)."""
     if not detections:
         return []
 
@@ -543,24 +559,25 @@ def enrich_detections_with_grabcut(
                 color_res=color,
                 output_path=debug_dir / f"chili_{idx:02d}_grabcut.jpg",
             )
-        enriched.append(
-            RawDetection(
-                class_id=color.stage_class_id,
-                class_name=color.stage,
-                maturity_index=color.maturity_index,
-                raw_maturity_index=color.raw_maturity_index,
-                confidence=det.confidence,
-                bbox=det.bbox,
-                is_anomaly=color.is_anomaly,
-                l_star_avg=color.l_star_avg,
-                a_star_avg=color.a_star_avg,
-                b_star_avg=color.b_star_avg,
-                pot_id=color.pot_id,
-                variety=color.variety,
-                source=det.source,
-                manual_id=det.manual_id,
-            )
+        new_det = RawDetection(
+            class_id=color.stage_class_id,
+            class_name=color.stage,
+            maturity_index=color.maturity_index,
+            raw_maturity_index=color.raw_maturity_index,
+            confidence=det.confidence,
+            bbox=det.bbox,
+            is_anomaly=color.is_anomaly,
+            l_star_avg=color.l_star_avg,
+            a_star_avg=color.a_star_avg,
+            b_star_avg=color.b_star_avg,
+            pot_id=color.pot_id,
+            variety=color.variety,
+            source=det.source,
+            manual_id=det.manual_id,
         )
+        if detail_cache is not None:
+            detail_cache[id(new_det)] = detail
+        enriched.append(new_det)
 
     return enriched
 
@@ -569,15 +586,19 @@ def apply_detection_overrides(
     detections: list[RawDetection],
     overrides: list[dict],
     config: AnalyzerConfig,
+    protected_manual_ids: set[str] | None = None,
 ) -> list[RawDetection]:
-    """Menerapkan koreksi manual pengguna pada deteksi otomatis/manual:
-    - 'delete'       : menghapus kotak deteksi (false positive, mis. kayu/kabel)
+    """Menerapkan koreksi manual pengguna pada deteksi:
+    - 'delete'       : menghapus kotak deteksi (false positive / warisan sesi lalu).
+                       Tidak pernah menghapus kotak manual yang digambar langsung pada sesi ini
+                       (protected_manual_ids) dan menggunakan IoU >= 0.50 agar tidak mengenai cabai tetangga.
     - 'not_anomaly'  : memaksa buah bukan Anomali dan mengklasifikasikan ulang dari nilai Im
     - 'mark_anomaly' : menandai buah sebagai Anomali secara manual
     """
     if not detections or not overrides:
         return detections
 
+    protected = protected_manual_ids or set()
     parsed_overrides: list[tuple[BoundingBox, str]] = []
     for ov in overrides:
         if not isinstance(ov, dict):
@@ -613,20 +634,17 @@ def apply_detection_overrides(
     result: list[RawDetection] = []
     for det in detections:
         matched_action: str | None = None
-        best_score = -1.0
-        dcx, dcy = det.bbox.centroid()
+        best_iou = 0.0
         for ov_box, action in parsed_overrides:
             iou = det.bbox.iou(ov_box)
-            ocx, ocy = ov_box.centroid()
-            dist = ((dcx - ocx) ** 2 + (dcy - ocy) ** 2) ** 0.5
-            if iou >= 0.40 or dist <= 0.025:
-                # Beri prioritas pada override dengan IoU tertinggi (atau urutan terbaru bila sama)
-                score = iou if iou >= 0.40 else (0.39 - dist)
-                if score >= best_score:
-                    best_score = score
-                    matched_action = action
+            if iou >= 0.50 and iou >= best_iou:
+                best_iou = iou
+                matched_action = action
 
         if matched_action == "delete":
+            if det.source == "manual" and det.manual_id and det.manual_id in protected:
+                result.append(det)
+                continue
             continue
 
         if matched_action == "not_anomaly":

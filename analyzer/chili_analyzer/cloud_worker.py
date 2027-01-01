@@ -606,8 +606,17 @@ def run_cloud_pipeline(
             if str(r.get("capture_date")) == resolved_date
             and str(r.get("session_time")) == resolved_session_time
         ]
+        own_manual_ids = {
+            str(r["id"])
+            for r in all_manual_rows
+            if str(r.get("capture_date")) == resolved_date
+            and str(r.get("session_time")) == resolved_session_time
+        }
         detections = apply_detection_overrides(
-            [*auto_detections, *manual_enriched], session_overrides, config
+            [*auto_detections, *manual_enriched],
+            session_overrides,
+            config,
+            protected_manual_ids=own_manual_ids,
         )
 
         # Subbab 3.5.3: catat waktu inferensi murni model (ONNX), FPS, CPU %, dan RAM MB
@@ -768,9 +777,26 @@ def run_cloud_pipeline(
 
 
 def _download_image(url: str, dst_path: Path) -> Path:
+    """Mengunduh foto asli Supabase dengan cache lokal di analyzer/.cache/supabase_images/
+    agar tombol Sync tidak perlu mengunduh ulang foto besar setiap kali diklik."""
+    import hashlib
+
+    cache_dir = Path(__file__).resolve().parents[1] / ".cache" / "supabase_images"
+    cache_key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20] + ".jpg"
+    cached_file = cache_dir / cache_key
+    if cached_file.exists() and cached_file.stat().st_size > 0:
+        dst_path.write_bytes(cached_file.read_bytes())
+        return dst_path
+
     req = urllib.request.Request(url, headers={"User-Agent": "chili-analyzer/1.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
-        dst_path.write_bytes(resp.read())
+        data = resp.read()
+    dst_path.write_bytes(data)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached_file.write_bytes(data)
+    except OSError:
+        pass
     return dst_path
 
 
@@ -890,16 +916,30 @@ def sync_manual_boxes_supabase(
             if need_rerender:
                 local_img = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}.jpg"
                 _download_image(str(row["image_url"]), local_img)
+                grabcut_cache: dict[int, object] = {}
                 auto_recomputed = (
-                    enrich_detections_with_grabcut(local_img, auto_dets, session_cfg)
+                    enrich_detections_with_grabcut(
+                        local_img, auto_dets, session_cfg, detail_cache=grabcut_cache
+                    )
                     if auto_dets
                     else []
                 )
                 if manual_raw:
-                    manual_enriched = enrich_detections_with_grabcut(local_img, manual_raw, session_cfg)
+                    manual_enriched = enrich_detections_with_grabcut(
+                        local_img, manual_raw, session_cfg, detail_cache=grabcut_cache
+                    )
                 s_overrides = overrides_by_key.get(key, [])
+                own_manual_ids = {
+                    str(r["id"])
+                    for r in manual_rows
+                    if str(r.get("capture_date")) == s_date
+                    and str(r.get("session_time")) == s_time
+                }
                 merged_dets = apply_detection_overrides(
-                    [*auto_recomputed, *manual_enriched], s_overrides, session_cfg
+                    [*auto_recomputed, *manual_enriched],
+                    s_overrides,
+                    session_cfg,
+                    protected_manual_ids=own_manual_ids,
                 )
 
                 seg_local = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}_segmented.jpg"
@@ -908,6 +948,7 @@ def sync_manual_boxes_supabase(
                     detections=merged_dets,
                     config=session_cfg,
                     output_path=seg_local,
+                    precomputed_details=grabcut_cache,
                 )
                 seg_storage = f"{s_date}/{s_time.replace(':', '')}_manual_segmented.jpg"
                 seg_url = _upload_capture_image(client, seg_local, seg_storage)
