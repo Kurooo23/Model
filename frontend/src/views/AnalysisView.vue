@@ -391,12 +391,13 @@ function computeBoxIou(a, b) {
   return union > 0 ? inter / union : 0
 }
 
-function findMatchingOverride(bbox) {
+function findMatchingOverride(bbox, isOwnManual = false) {
   let matched = null
   let best = 0
   for (const ov of sessionOverrides.value) {
+    if (isOwnManual && ov.action === 'delete') continue
     const iou = computeBoxIou(bbox, ov.bbox)
-    if (iou >= 0.4 && iou >= best) {
+    if (iou >= 0.5 && iou >= best) {
       best = iou
       matched = ov
     }
@@ -609,7 +610,11 @@ const overlayBoxes = computed(() => {
       if (!obs?.bbox) continue
       const isManual = obs.source === 'manual'
       if (obs.manualId) coveredManualIds.add(String(obs.manualId))
-      const matchedOverride = findMatchingOverride(obs.bbox)
+      const isOwnManual =
+        isManual &&
+        Boolean(obs.manualId) &&
+        sessionManualBoxes.value.some((mb) => String(mb.id) === String(obs.manualId))
+      const matchedOverride = findMatchingOverride(obs.bbox, isOwnManual)
       items.push({
         key: obs.manualId ? `manual-${obs.manualId}` : `${track.trackId}-${obs.sessionTime}`,
         trackId: track.trackId,
