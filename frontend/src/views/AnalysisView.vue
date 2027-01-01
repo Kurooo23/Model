@@ -1586,35 +1586,48 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <div class="box-action-bar__buttons">
+            <button
+              v-if="selectedBox.isAnomaly"
+              type="button"
+              class="btn btn--primary box-action-bar__btn"
+              :disabled="isSavingOverride"
+              @click="applyBoxOverride(selectedBox, 'not_anomaly')"
+            >
+              ✓ Jadikan Cabai (Bukan Anomali)
+            </button>
+            <button
+              v-else-if="!selectedBox.pendingSync"
+              type="button"
+              class="btn btn--secondary box-action-bar__btn"
+              :disabled="isSavingOverride"
+              @click="applyBoxOverride(selectedBox, 'mark_anomaly')"
+            >
+              ! Tandai Anomali
+            </button>
             <template v-if="selectedBox.isManual && selectedBox.manualId">
+              <button
+                v-if="!sessionManualBoxes.some((mb) => String(mb.id) === String(selectedBox.manualId))"
+                type="button"
+                class="btn btn--danger-outline box-action-bar__btn"
+                :disabled="isSavingOverride"
+                @click="applyBoxOverride(selectedBox, 'delete')"
+              >
+                ✕ Hapus di Sesi Ini
+              </button>
               <button
                 type="button"
                 class="btn btn--danger-outline box-action-bar__btn"
                 :disabled="isSavingManualBox"
                 @click="removeManualBox(selectedBox.manualId); selectedBox = null"
               >
-                ✕ Hapus Kotak Manual
+                {{
+                  sessionManualBoxes.some((mb) => String(mb.id) === String(selectedBox.manualId))
+                    ? '✕ Hapus Kotak Manual'
+                    : '✕ Hapus Permanen (Semua Sesi)'
+                }}
               </button>
             </template>
             <template v-else>
-              <button
-                v-if="selectedBox.isAnomaly"
-                type="button"
-                class="btn btn--primary box-action-bar__btn"
-                :disabled="isSavingOverride"
-                @click="applyBoxOverride(selectedBox, 'not_anomaly')"
-              >
-                ✓ Jadikan Cabai (Bukan Anomali)
-              </button>
-              <button
-                v-else
-                type="button"
-                class="btn btn--secondary box-action-bar__btn"
-                :disabled="isSavingOverride"
-                @click="applyBoxOverride(selectedBox, 'mark_anomaly')"
-              >
-                ! Tandai Anomali
-              </button>
               <button
                 type="button"
                 class="btn btn--danger-outline box-action-bar__btn"

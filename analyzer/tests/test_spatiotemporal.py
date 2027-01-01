@@ -742,3 +742,34 @@ def test_dedupe_auto_against_manual_prevents_manual_box_duplication():
     )
     assert len(cleaned) == 1
     assert abs(cleaned[0].bbox.x1 - 0.20) < 1e-6
+
+
+def test_select_manual_raw_carries_forward_earlier_manual_boxes_unless_rtdetr_detected():
+    from chili_analyzer.cloud_worker import _select_manual_raw_for_session
+
+    all_rows = [
+        # Kotak manual dari sesi pagi 08:09: buah 1 (tidak terdeteksi RT-DETR di 13:13) & buah 2 (terdeteksi RT-DETR di 13:13)
+        {
+            "id": "m-keep",
+            "capture_date": "2027-01-01",
+            "session_time": "08:09",
+            "bbox_x1": 0.75,
+            "bbox_y1": 0.68,
+            "bbox_x2": 0.80,
+            "bbox_y2": 0.77,
+        },
+        {
+            "id": "m-already-auto",
+            "capture_date": "2027-01-01",
+            "session_time": "08:09",
+            "bbox_x1": 0.20,
+            "bbox_y1": 0.30,
+            "bbox_x2": 0.30,
+            "bbox_y2": 0.45,
+        },
+    ]
+    # Pada sesi 13:13, RT-DETR berhasil mendeteksi buah 2 (0.20..0.30), tapi tidak buah 1 (0.75..0.80)
+    auto_1313 = [_sample_det(0, "Mentah", -10.0, 0.20, 0.30)]
+
+    selected = _select_manual_raw_for_session(all_rows, "2027-01-01", "13:13", auto_1313)
+    assert [d.manual_id for d in selected] == ["m-keep"]

@@ -349,6 +349,52 @@ def _manual_rows_to_raw(rows: list[dict]) -> list[RawDetection]:
     return dets
 
 
+def _select_manual_raw_for_session(
+    all_manual_rows: list[dict],
+    session_date: str,
+    session_time: str,
+    auto_dets: list[RawDetection],
+) -> list[RawDetection]:
+    """Memilih kotak manual untuk suatu sesi:
+    1) Kotak manual yang digambar langsung pada sesi ini, PLUS
+    2) Warisan (carry-forward) kotak manual dari sesi/hari sebelumnya agar buah yang sama
+       otomatis tetap terhitung & ter-track antar sesi (08:00 -> 13:00 -> 17:00)
+       selama buah tersebut belum dideteksi otomatis oleh RT-DETR (IoU < 0.30).
+    """
+    current_rows = []
+    earlier_rows = []
+    for row in all_manual_rows:
+        r_date = str(row.get("capture_date") or "")
+        r_time = str(row.get("session_time") or "")
+        if not r_date:
+            continue
+        if r_date == session_date and r_time == session_time:
+            current_rows.append(row)
+        elif (r_date, r_time) < (session_date, session_time):
+            earlier_rows.append(row)
+
+    selected: list[RawDetection] = []
+    for det in _manual_rows_to_raw(current_rows):
+        if any(det.bbox.iou(prev.bbox) >= 0.85 for prev in selected):
+            continue
+        selected.append(det)
+
+    # Urutkan warisan dari yang paling baru agar koordinat terbaru menjadi prioritas
+    earlier_rows.sort(
+        key=lambda r: (str(r.get("capture_date") or ""), str(r.get("session_time") or "")),
+        reverse=True,
+    )
+    for det in _manual_rows_to_raw(earlier_rows):
+        # Jika RT-DETR di sesi baru ini sudah mendeteksi buahnya sendiri, tidak perlu dobel
+        if any(det.bbox.iou(a.bbox) >= 0.30 for a in auto_dets):
+            continue
+        if any(det.bbox.iou(prev.bbox) >= 0.40 for prev in selected):
+            continue
+        selected.append(det)
+
+    return selected
+
+
 def _dedupe_auto_against_manual(
     auto_dets: list[RawDetection],
     manual_raw: list[RawDetection],
@@ -544,20 +590,25 @@ def run_cloud_pipeline(
         auto_detections = engine.predict(frame_path)
         elapsed_sec = max(time.perf_counter() - t0, 1e-6)
 
-        # Gabungkan kotak manual dari tabel manual_boxes untuk sesi yang sama (jika ada)
-        manual_rows = [
-            r
-            for r in _load_manual_boxes_supabase(client, resolved_date)
-            if str(r.get("capture_date")) == resolved_date
-            and str(r.get("session_time")) == resolved_session_time
-        ]
-        manual_raw = _manual_rows_to_raw(manual_rows)
+        # Gabungkan kotak manual sesi ini + warisan dari sesi sebelumnya (jika tidak overlap RT-DETR)
+        all_manual_rows = _load_manual_boxes_supabase(client, resolved_date)
+        manual_raw = _select_manual_raw_for_session(
+            all_manual_rows, resolved_date, resolved_session_time, auto_detections
+        )
         manual_enriched = (
             enrich_detections_with_grabcut(frame_path, manual_raw, config)
             if manual_raw
             else []
         )
-        detections = [*auto_detections, *manual_enriched]
+        session_overrides = [
+            r
+            for r in _load_detection_overrides_supabase(client, resolved_date)
+            if str(r.get("capture_date")) == resolved_date
+            and str(r.get("session_time")) == resolved_session_time
+        ]
+        detections = apply_detection_overrides(
+            [*auto_detections, *manual_enriched], session_overrides, config
+        )
 
         # Subbab 3.5.3: catat waktu inferensi murni model (ONNX), FPS, CPU %, dan RAM MB
         total_predict_ms = round(elapsed_sec * 1000.0, 2)
@@ -789,10 +840,6 @@ def sync_manual_boxes_supabase(
     }
 
     manual_rows = _load_manual_boxes_supabase(client, resolved_date)
-    manual_by_key: dict[tuple[str, str], list[dict]] = {}
-    for row in manual_rows:
-        key = (str(row["capture_date"]), str(row["session_time"]))
-        manual_by_key.setdefault(key, []).append(row)
 
     override_rows = _load_detection_overrides_supabase(client, resolved_date)
     overrides_by_key: dict[tuple[str, str], list[dict]] = {}
@@ -827,9 +874,16 @@ def sync_manual_boxes_supabase(
             ]
             seg_url = prev_sess.segmented_image_url if prev_sess else None
 
-            m_rows = manual_by_key.get(key, [])
-            manual_raw = _manual_rows_to_raw(m_rows) if m_rows else []
-            auto_dets = _dedupe_auto_against_manual(raw_auto_dets, manual_raw)
+            # Bersihkan dulu auto_dets dari bekas kotak manual yang pernah ter-load sebagai 'auto'
+            all_manual_candidates = _manual_rows_to_raw(
+                [
+                    r
+                    for r in manual_rows
+                    if (str(r.get("capture_date") or ""), str(r.get("session_time") or "")) <= key
+                ]
+            )
+            auto_dets = _dedupe_auto_against_manual(raw_auto_dets, all_manual_candidates)
+            manual_raw = _select_manual_raw_for_session(manual_rows, s_date, s_time, auto_dets)
             manual_enriched: list[RawDetection] = []
             need_rerender = s_date == resolved_date and bool(row.get("image_url"))
 

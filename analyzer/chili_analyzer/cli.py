@@ -203,20 +203,13 @@ def _match_overrides_for_frame(
 def _match_manual_entries_for_frame(
     frame: CapturedFrame,
     manual_entries: list[dict],
+    auto_dets: list[RawDetection] | None = None,
 ) -> list[RawDetection]:
-    matched: list[RawDetection] = []
+    current_matched: list[RawDetection] = []
+    earlier_entries: list[tuple[tuple[str, str], RawDetection]] = []
     for entry in manual_entries:
         if not isinstance(entry, dict):
             continue
-        entry_img = str(entry.get("imagePath") or "").strip().lstrip("/")
-        if entry_img:
-            if entry_img != frame.relative_path:
-                continue
-        else:
-            if str(entry.get("date") or "") != frame.date:
-                continue
-            if str(entry.get("sessionTime") or "") != frame.session_time:
-                continue
         bbox_raw = entry.get("bbox")
         if not isinstance(bbox_raw, dict):
             continue
@@ -229,18 +222,36 @@ def _match_manual_entries_for_frame(
                 continue
         except (KeyError, TypeError, ValueError):
             continue
-        matched.append(
-            RawDetection(
-                class_id=0,
-                class_name="cabai",
-                maturity_index=0.0,
-                confidence=1.0,
-                bbox=BoundingBox(x1=x1, y1=y1, x2=x2, y2=y2),
-                source="manual",
-                manual_id=str(entry.get("id") or ""),
-            )
+        det = RawDetection(
+            class_id=0,
+            class_name="cabai",
+            maturity_index=0.0,
+            confidence=1.0,
+            bbox=BoundingBox(x1=x1, y1=y1, x2=x2, y2=y2),
+            source="manual",
+            manual_id=str(entry.get("id") or ""),
         )
-    return matched
+        entry_img = str(entry.get("imagePath") or "").strip().lstrip("/")
+        e_date = str(entry.get("date") or "")
+        e_time = str(entry.get("sessionTime") or "")
+        is_exact = (entry_img == frame.relative_path) if entry_img else (
+            e_date == frame.date and e_time == frame.session_time
+        )
+        if is_exact:
+            current_matched.append(det)
+        elif e_date and (e_date, e_time) < (frame.date, frame.session_time):
+            earlier_entries.append(((e_date, e_time), det))
+
+    selected: list[RawDetection] = list(current_matched)
+    earlier_entries.sort(key=lambda item: item[0], reverse=True)
+    existing_auto = auto_dets or []
+    for _, det in earlier_entries:
+        if any(det.bbox.iou(a.bbox) >= 0.30 for a in existing_auto):
+            continue
+        if any(det.bbox.iou(prev.bbox) >= 0.40 for prev in selected):
+            continue
+        selected.append(det)
+    return selected
 
 
 def _render_local_overlay(
@@ -330,7 +341,7 @@ def _cmd_analyze(
             if override_zones and auto_dets and frame.path.exists()
             else auto_dets
         )
-        manual_raw = _match_manual_entries_for_frame(frame, manual_entries)
+        manual_raw = _match_manual_entries_for_frame(frame, manual_entries, effective_auto)
         manual_enriched = (
             enrich_detections_with_grabcut(frame.path, manual_raw, frame_cfg)
             if manual_raw
@@ -433,7 +444,7 @@ def _cmd_recompute_local(
         frame_cfg = config.with_pot_zones(override_zones) if override_zones else config
         prev = existing_by_path.get(frame.relative_path)
         prev_auto_dets = [d for d in (prev.detections if prev else []) if d.source != "manual"]
-        manual_raw = _match_manual_entries_for_frame(frame, manual_entries)
+        manual_raw = _match_manual_entries_for_frame(frame, manual_entries, prev_auto_dets)
         # Hitung ulang GrabCut + normalisasi varietas pot pada sesi tanggal target
         # agar perubahan varietas/batas Pot A/B/C per sesi (Bara / Pelita / Juwita) langsung berlaku ke semua buah
         if frame.date == target_date and prev_auto_dets and frame.path.exists():
