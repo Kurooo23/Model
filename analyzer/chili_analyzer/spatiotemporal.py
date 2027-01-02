@@ -427,7 +427,22 @@ def build_spatiotemporal_report(
     track yang cocok dengan kotak tersebut ditutup permanen mulai sesi itu ke depan sehingga
     ID track lama TIDAK PERNAH dipakai ulang oleh buah cabai baru (otomatis maupun manual)."""
     ordered_sessions = sorted(sessions, key=lambda s: (s.timestamp_epoch_sec, s.session_time))
-    close_events = closed_override_events or []
+    raw_close_events = closed_override_events or []
+
+    # Hanya anggap delete override sebagai "tutup permanen / buah dipetik" jika pada sesi override
+    # tersebut memang TIDAK ada lagi deteksi (otomatis maupun manual) di sekitar kotak yang dihapus.
+    # Jika pada sesi yang sama masih ada kotak pengganti (reposisi / hapus dobel manual vs auto),
+    # track lama tetap terbuka agar ID aslinya tidak pecah menjadi ID baru.
+    sessions_by_key = {(s.date, s.session_time): s for s in ordered_sessions}
+    close_events: list[tuple[str, str, BoundingBox]] = []
+    for ov_date, ov_time, ov_bbox in raw_close_events:
+        ov_sess = sessions_by_key.get((ov_date, ov_time))
+        if ov_sess is not None and any(
+            d.bbox.iou(ov_bbox) >= 0.15 or d.bbox.centroid_distance(ov_bbox) <= 0.035
+            for d in ov_sess.detections
+        ):
+            continue
+        close_events.append((ov_date, ov_time, ov_bbox))
 
     active_tracks: list[_ActiveTrack] = []
     next_track_num = 1

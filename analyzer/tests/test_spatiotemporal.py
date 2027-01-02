@@ -898,6 +898,41 @@ def test_repositioning_manual_box_in_same_session_keeps_same_track_id():
     events_picked = _extract_closed_override_events(overrides, [])
     assert len(events_picked) == 1
 
+    # Kasus hapus kotak manual dobel ketika deteksi AUTO RT-DETR sudah ada di posisi yang sama:
+    # track lama tetap terbuka dan menyambung ke deteksi auto (tidak pecah jadi ID baru)
+    cfg = AnalyzerConfig()
+    old_manual = BoundingBox(0.323, 0.027, 0.333, 0.061)
+    auto_same_fruit = BoundingBox(0.318, 0.023, 0.326, 0.064)
+    rep = build_spatiotemporal_report(
+        sessions=[
+            SessionDetections(
+                date="2027-01-02",
+                session_time="08:11",
+                timestamp_epoch_sec=1798848660,
+                image_path="s1.jpg",
+                detections=[
+                    RawDetection(0, "Mentah", -11.9, 1.0, old_manual, source="manual", manual_id="m1")
+                ],
+            ),
+            SessionDetections(
+                date="2027-01-02",
+                session_time="13:07",
+                timestamp_epoch_sec=1798866420,
+                image_path="s2.jpg",
+                detections=[
+                    RawDetection(0, "Mentah", -11.6, 0.75, auto_same_fruit, source="auto")
+                ],
+            ),
+        ],
+        target_date="2027-01-02",
+        config=cfg,
+        generated_at_epoch_sec=1798866500,
+        closed_override_events=[("2027-01-02", "13:07", old_manual)],
+    )
+    assert rep.total_tracks == 1
+    assert rep.tracks[0].track_id == "CHILI-001"
+    assert rep.tracks[0].observation_count == 2
+
 
 def test_grabcut_collapse_fallback_keeps_thin_green_chili_on_green_leaf_as_mentah():
     cfg = AnalyzerConfig()
