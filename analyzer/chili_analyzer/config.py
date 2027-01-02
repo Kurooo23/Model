@@ -111,13 +111,13 @@ class AnalyzerConfig:
     # Contoh: Pot Bara (ripe_ref_index=33) -> Im_raw=33 menjadi (33/33)*40 = 40 (Matang);
     #         Pot Pelita (ripe_ref_index=40) -> Im_raw=40 menjadi (40/40)*40 = 40 (Matang).
     enable_grabcut_color: bool = True
-    grabcut_margin_ratio: float = 0.30
+    grabcut_margin_ratio: float = 0.15
     grabcut_iterations: int = 5
     morph_kernel_size: int = 3
     unripe_threshold_index: float = 0.0
     harvest_target_index: float = 40.0
-    anomaly_l_threshold: float = 12.0
-    anomaly_chroma_threshold: float = 6.0
+    anomaly_l_threshold: float = 18.0
+    anomaly_chroma_threshold: float = 8.0
     anomaly_dark_ratio_threshold: float = 0.45
     pot_zones: list[PotZone] = field(default_factory=_default_pot_zones)
     classes: list[ClassSpec] = field(default_factory=_default_classes)
@@ -161,13 +161,13 @@ class AnalyzerConfig:
             threads=int(data.get("threads", 0)),
             roi_polygon=_parse_roi_polygon(data.get("roiPolygon")),
             enable_grabcut_color=bool(data.get("enableGrabcutColor", True)),
-            grabcut_margin_ratio=float(data.get("grabcutMarginRatio", 0.30)),
+            grabcut_margin_ratio=float(data.get("grabcutMarginRatio", 0.15)),
             grabcut_iterations=int(data.get("grabcutIterations", 5)),
             morph_kernel_size=int(data.get("morphKernelSize", 3)),
             unripe_threshold_index=float(data.get("unripeThresholdIndex", 0.0)),
             harvest_target_index=float(data.get("harvestTargetIndex", 40.0)),
-            anomaly_l_threshold=float(data.get("anomalyLThreshold", 12.0)),
-            anomaly_chroma_threshold=float(data.get("anomalyChromaThreshold", 6.0)),
+            anomaly_l_threshold=float(data.get("anomalyLThreshold", 18.0)),
+            anomaly_chroma_threshold=float(data.get("anomalyChromaThreshold", 8.0)),
             anomaly_dark_ratio_threshold=float(
                 data.get("anomalyDarkRatioThreshold", 0.45)
             ),

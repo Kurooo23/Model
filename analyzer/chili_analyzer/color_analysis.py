@@ -88,16 +88,15 @@ def auto_white_balance(image_bgr: np.ndarray) -> np.ndarray:
     return balanced.astype(np.uint8)
 
 
-def segment_chili_grabcut_detailed(
+def segment_chili_grabcut_adaptive(
     image_bgr: np.ndarray,
     bbox: BoundingBox,
     margin_ratio: float = 0.30,
     iter_count: int = 5,
     morph_kernel_size: int = 3,
 ) -> GrabCutSegmentDetail:
-    """Memotong citra di sekitar bounding box (+margin background), lalu menjalankan
-    GrabCut berbasis masker adaptif warna CIE L*a*b* (GC_INIT_WITH_MASK) + morfologi
-    + filter komponen utama agar baik cabai tegak maupun miring/diagonal tersegmentasi utuh."""
+    """GrabCut berbasis masker adaptif warna CIE L*a*b* (GC_INIT_WITH_MASK) + morfologi
+    + filter komponen utama agar cabai miring/diagonal/lebar tersegmentasi utuh."""
     cv2 = _import_cv2()
     img_h, img_w = image_bgr.shape[:2]
 
@@ -137,11 +136,6 @@ def segment_chili_grabcut_detailed(
     mx = rect_x + rect_w // 2
     my = rect_y + rect_h // 2
 
-    # Inisialisasi GC_INIT_WITH_MASK adaptif warna CIE L*a*b*:
-    # 1) Estimasi warna inti kulit cabai dari pusat kotak (mengabaikan kilap putih L*>85)
-    # 2) Tandai piksel di dalam kotak yang identik dengan tembok/latar luar sebagai GC_PR_BGD
-    # 3) Tandai tubuh cabai yang terhubung dengan piksel inti (baik tegak maupun diagonal) sebagai GC_FGD
-    #    dengan batas <= 32% luas bbox agar daun hijau di sekitar tidak ikut terseeding
     lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).astype(np.float32)
     l_ch = lab[:, :, 0] * (100.0 / 255.0)
     a_ch = lab[:, :, 1] - 128.0
@@ -253,12 +247,10 @@ def segment_chili_grabcut_detailed(
         fg_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
         fg_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = 1
 
-    # Rapikan kontur masker biner dengan operasi morfologi (opening lalu closing)
     if morph_kernel_size >= 3:
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
 
-    # Ambil hanya komponen utama yang menyentuh anchor buah (atau komponen terbesar)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_mask, connectivity=8)
     if num_labels > 2:
         a_lbl = int(labels[anchor_y, anchor_x])
@@ -269,11 +261,102 @@ def segment_chili_grabcut_detailed(
             fg_mask = (labels == largest_lbl).astype(np.uint8)
 
     if int(fg_mask.sum()) / inner_area < 0.08:
-        # Guard darurat jika GrabCut tetap kolaps ekstrem (< 8% luas bbox)
         fg_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
         ax_x = max(1, int(round(rect_w * 0.35)))
         ax_y = max(1, int(round(rect_h * 0.38)))
         cv2.ellipse(fg_mask, (mx, my), (ax_x, ax_y), 0, 0, 360, 1, -1)
+        if int(fg_mask.sum()) == 0:
+            fg_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = 1
+
+    return GrabCutSegmentDetail(
+        crop_bgr=crop,
+        fg_mask=fg_mask,
+        crop_box_px=(cx1, cy1, cx2, cy2),
+        inner_rect_px=(rect_x, rect_y, rect_w, rect_h),
+    )
+
+
+def segment_chili_grabcut_detailed(
+    image_bgr: np.ndarray,
+    bbox: BoundingBox,
+    margin_ratio: float = 0.15,
+    iter_count: int = 5,
+    morph_kernel_size: int = 3,
+) -> GrabCutSegmentDetail:
+    """Memotong citra di sekitar bounding box (+margin), lalu menjalankan GrabCut + morfologi."""
+    cv2 = _import_cv2()
+    img_h, img_w = image_bgr.shape[:2]
+
+    bx1 = max(0, min(img_w - 1, int(round(bbox.x1 * img_w))))
+    by1 = max(0, min(img_h - 1, int(round(bbox.y1 * img_h))))
+    bx2 = max(bx1 + 1, min(img_w, int(round(bbox.x2 * img_w))))
+    by2 = max(by1 + 1, min(img_h, int(round(bbox.y2 * img_h))))
+
+    bw = max(1, bx2 - bx1)
+    bh = max(1, by2 - by1)
+    pad_x = max(2, int(round(bw * margin_ratio)))
+    pad_y = max(2, int(round(bh * margin_ratio)))
+
+    cx1 = max(0, bx1 - pad_x)
+    cy1 = max(0, by1 - pad_y)
+    cx2 = min(img_w, bx2 + pad_x)
+    cy2 = min(img_h, by2 + pad_y)
+
+    crop = image_bgr[cy1:cy2, cx1:cx2]
+    crop_h, crop_w = crop.shape[:2]
+
+    rect_x = max(1, bx1 - cx1)
+    rect_y = max(1, by1 - cy1)
+    rect_w = max(1, min(crop_w - rect_x - 1, bw))
+    rect_h = max(1, min(crop_h - rect_y - 1, bh))
+
+    if crop_h < 6 or crop_w < 6 or rect_w < 2 or rect_h < 2:
+        fallback_mask = np.ones((crop_h, crop_w), dtype=np.uint8)
+        return GrabCutSegmentDetail(
+            crop_bgr=crop,
+            fg_mask=fallback_mask,
+            crop_box_px=(cx1, cy1, cx2, cy2),
+            inner_rect_px=(rect_x, rect_y, rect_w, rect_h),
+        )
+
+    gc_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+    bgd_model = np.zeros((1, 65), dtype=np.float64)
+    fgd_model = np.zeros((1, 65), dtype=np.float64)
+
+    try:
+        cv2.grabCut(
+            crop,
+            gc_mask,
+            (rect_x, rect_y, rect_w, rect_h),
+            bgd_model,
+            fgd_model,
+            max(1, iter_count),
+            cv2.GC_INIT_WITH_RECT,
+        )
+        fg_mask = np.where(
+            (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
+            1,
+            0,
+        ).astype(np.uint8)
+    except cv2.error:
+        fg_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+        fg_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = 1
+
+    if morph_kernel_size >= 3:
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (morph_kernel_size, morph_kernel_size)
+        )
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
+
+    inner_area = max(1, rect_w * rect_h)
+    if int(fg_mask.sum()) / inner_area < 0.15:
+        fg_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+        cx_in = rect_x + rect_w // 2
+        cy_in = rect_y + rect_h // 2
+        ax_x = max(1, int(round(rect_w * 0.35)))
+        ax_y = max(1, int(round(rect_h * 0.38)))
+        cv2.ellipse(fg_mask, (cx_in, cy_in), (ax_x, ax_y), 0, 0, 360, 1, -1)
         if int(fg_mask.sum()) == 0:
             fg_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = 1
 
