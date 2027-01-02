@@ -414,6 +414,71 @@ def _finalize_track(track: _ActiveTrack, harvest_target_index: float = 40.0) -> 
     )
 
 
+def _solve_linear_sum_assignment(cost_matrix: list[list[float]]) -> list[tuple[int, int]]:
+    """Algoritma Hungarian (Kuhn-Munkres) O(n^3) murni Python tanpa dependensi eksternal.
+    Mengembalikan daftar pasangan (row, col) yang meminimalkan total biaya."""
+    n_rows = len(cost_matrix)
+    if n_rows == 0:
+        return []
+    n_cols = len(cost_matrix[0])
+    if n_cols == 0:
+        return []
+
+    transposed = False
+    if n_rows > n_cols:
+        cost_matrix = [[cost_matrix[r][c] for r in range(n_rows)] for c in range(n_cols)]
+        n_rows, n_cols = n_cols, n_rows
+        transposed = True
+
+    u = [0.0] * (n_rows + 1)
+    v = [0.0] * (n_cols + 1)
+    p = [0] * (n_cols + 1)
+    way = [0] * (n_cols + 1)
+
+    for i in range(1, n_rows + 1):
+        p[0] = i
+        j0 = 0
+        minv = [float("inf")] * (n_cols + 1)
+        used = [False] * (n_cols + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = float("inf")
+            j1 = 0
+            row_cost = cost_matrix[i0 - 1]
+            for j in range(1, n_cols + 1):
+                if not used[j]:
+                    cur = row_cost[j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(n_cols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    pairs: list[tuple[int, int]] = []
+    for j in range(1, n_cols + 1):
+        if p[j] > 0:
+            r, c = p[j] - 1, j - 1
+            pairs.append((c, r) if transposed else (r, c))
+    return pairs
+
+
 def build_spatiotemporal_report(
     sessions: list[SessionDetections],
     target_date: str,
@@ -423,6 +488,8 @@ def build_spatiotemporal_report(
 ) -> AnalysisReport:
     """Menghitung asosiasi spasio-temporal lintas sesi serta estimasi laju kematangan (ΔIm/Δt).
 
+    Menggunakan optimal linear assignment (Hungarian) berbasis jarak kuadrat centroid (d^2)
+    agar pergeseran kecil pot/ranting antar sesi TIDAK PERNAH menukar ID dua cabai bertetangga.
     Jika `closed_override_events` diberikan (dari koreksi 'delete' / buah dipetik pada sesi tertentu),
     track yang cocok dengan kotak tersebut ditutup permanen mulai sesi itu ke depan sehingga
     ID track lama TIDAK PERNAH dipakai ulang oleh buah cabai baru (otomatis maupun manual)."""
@@ -446,6 +513,9 @@ def build_spatiotemporal_report(
 
     active_tracks: list[_ActiveTrack] = []
     next_track_num = 1
+    max_d = max(float(config.max_centroid_distance), 0.01)
+    unmatched_cost = (max_d * max_d) + 1.0
+    forbidden_cost = 1e6
 
     for session in ordered_sessions:
         sess_key = (session.date, session.session_time)
@@ -458,30 +528,36 @@ def build_spatiotemporal_report(
                         track.closed = True
                         break
 
-        candidates: list[tuple[int, int, float]] = []
-        for track_idx, track in enumerate(active_tracks):
-            if track.closed:
-                continue
-            for det_idx, det in enumerate(session.detections):
-                iou = track.last_bbox.iou(det.bbox)
-                dist = track.last_bbox.centroid_distance(det.bbox)
-                if iou >= config.iou_match_threshold or dist <= config.max_centroid_distance:
-                    score = iou * 2.0 + (1.0 - min(dist, 1.0))
-                    candidates.append((track_idx, det_idx, score))
+        open_indices = [idx for idx, tr in enumerate(active_tracks) if not tr.closed]
+        n_open = len(open_indices)
+        n_dets = len(session.detections)
+        matched_dets = [False] * n_dets
 
-        candidates.sort(key=lambda item: item[2], reverse=True)
+        if n_open > 0 and n_dets > 0:
+            # Matriks biaya [n_open x (n_dets + n_open)] dengan kolom dummy untuk track yang tidak cocok.
+            # Biaya pasangan valid = dist^2 (dengan tie-breaker IoU sangat kecil) agar pergeseran pot
+            # secara translasi tidak pernah menukar ID dua buah cabai yang berdekatan.
+            valid_pairs: set[tuple[int, int]] = set()
+            cost_matrix: list[list[float]] = []
+            for r, track_idx in enumerate(open_indices):
+                track = active_tracks[track_idx]
+                row = [forbidden_cost] * (n_dets + n_open)
+                for det_idx, det in enumerate(session.detections):
+                    iou = track.last_bbox.iou(det.bbox)
+                    dist = track.last_bbox.centroid_distance(det.bbox)
+                    if iou >= config.iou_match_threshold or dist <= config.max_centroid_distance:
+                        valid_pairs.add((r, det_idx))
+                        row[det_idx] = (dist * dist) - (1e-5 * iou)
+                row[n_dets + r] = unmatched_cost
+                cost_matrix.append(row)
 
-        matched_tracks = [False] * len(active_tracks)
-        matched_dets = [False] * len(session.detections)
-
-        for track_idx, det_idx, _ in candidates:
-            if matched_tracks[track_idx] or matched_dets[det_idx]:
-                continue
-            matched_tracks[track_idx] = True
-            matched_dets[det_idx] = True
-            det = session.detections[det_idx]
-            active_tracks[track_idx].last_bbox = det.bbox
-            active_tracks[track_idx].observations.append(_to_observation(session, det))
+            for r, col in _solve_linear_sum_assignment(cost_matrix):
+                if col < n_dets and (r, col) in valid_pairs:
+                    track_idx = open_indices[r]
+                    det = session.detections[col]
+                    matched_dets[col] = True
+                    active_tracks[track_idx].last_bbox = det.bbox
+                    active_tracks[track_idx].observations.append(_to_observation(session, det))
 
         for det_idx, det in enumerate(session.detections):
             if matched_dets[det_idx]:

@@ -934,6 +934,52 @@ def test_repositioning_manual_box_in_same_session_keeps_same_track_id():
     assert rep.tracks[0].observation_count == 2
 
 
+def test_hungarian_matching_prevents_id_swaps_when_pot_shifts_slightly():
+    """Dua cabai bertetangga (mis. CHILI-019 kiri & CHILI-026 kanan) yang sama-sama
+    bergeser sedikit ke kiri saat pot dipindah kembali tidak boleh bertukar ID."""
+    cfg = AnalyzerConfig()
+    # Sesi 1: kiri (0.686..0.698) & kanan (0.697..0.709)
+    b_left_1 = BoundingBox(0.686, 0.115, 0.698, 0.151)
+    b_right_1 = BoundingBox(0.697, 0.130, 0.709, 0.168)
+    # Sesi 2: keduanya geser ke kiri ~0.008 (sehingga kanan baru agak dekat posisi kiri lama!)
+    b_left_2 = BoundingBox(0.676, 0.108, 0.688, 0.142)
+    b_right_2 = BoundingBox(0.692, 0.118, 0.704, 0.154)
+
+    rep = build_spatiotemporal_report(
+        sessions=[
+            SessionDetections(
+                date="2027-01-02",
+                session_time="08:11",
+                timestamp_epoch_sec=1798848660,
+                image_path="s1.jpg",
+                detections=[
+                    RawDetection(0, "Mentah", -15.0, 0.85, b_left_1),
+                    RawDetection(0, "Mentah", -16.0, 0.85, b_right_1),
+                ],
+            ),
+            SessionDetections(
+                date="2027-01-02",
+                session_time="13:07",
+                timestamp_epoch_sec=1798866420,
+                image_path="s2.jpg",
+                detections=[
+                    RawDetection(0, "Mentah", -14.5, 0.85, b_right_2),
+                    RawDetection(0, "Mentah", -15.5, 0.85, b_left_2),
+                ],
+            ),
+        ],
+        target_date="2027-01-02",
+        config=cfg,
+        generated_at_epoch_sec=1798866500,
+    )
+
+    assert rep.total_tracks == 2
+    t_left, t_right = rep.tracks[0], rep.tracks[1]
+    # Kiri tetap kiri, kanan tetap kanan (tidak tertukar!)
+    assert t_left.observations[1].bbox == b_left_2
+    assert t_right.observations[1].bbox == b_right_2
+
+
 def test_grabcut_collapse_fallback_keeps_thin_green_chili_on_green_leaf_as_mentah():
     cfg = AnalyzerConfig()
     # Cabai hijau tipis di tengah latar daun hijau + sedikit ujung kecokelatan di atas (skenario CHILI-007)
