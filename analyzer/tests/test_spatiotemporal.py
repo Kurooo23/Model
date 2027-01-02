@@ -864,6 +864,41 @@ def test_closed_track_id_is_never_reused_for_new_manual_or_auto_chili():
     assert t2.observations[0].manual_id == "new-m-1"
 
 
+def test_repositioning_manual_box_in_same_session_keeps_same_track_id():
+    """Menghapus kotak warisan yang sedikit meleset lalu menggambar ulang kotak manual
+    pengganti pada SESI YANG SAMA (mis. CHILI-029) harus mempertahankan ID lama, bukan buat ID baru."""
+    from chili_analyzer.cloud_worker import _extract_closed_override_events
+
+    overrides = [
+        {
+            "capture_date": "2027-01-02",
+            "session_time": "13:07",
+            "bbox_x1": 0.805,
+            "bbox_y1": 0.466,
+            "bbox_x2": 0.819,
+            "bbox_y2": 0.490,
+            "action": "delete",
+        }
+    ]
+    manuals = [
+        {
+            "capture_date": "2027-01-02",
+            "session_time": "13:07",
+            "bbox_x1": 0.800,
+            "bbox_y1": 0.477,
+            "bbox_x2": 0.813,
+            "bbox_y2": 0.499,
+        }
+    ]
+    # Karena ada kotak manual pengganti di sesi yang sama dan dekat, track TIDAK ditutup permanen
+    events = _extract_closed_override_events(overrides, manuals)
+    assert events == []
+
+    # Namun jika tidak ada kotak pengganti di sesi itu (buah dipetik), event penutupan tetap aktif
+    events_picked = _extract_closed_override_events(overrides, [])
+    assert len(events_picked) == 1
+
+
 def test_grabcut_collapse_fallback_keeps_thin_green_chili_on_green_leaf_as_mentah():
     cfg = AnalyzerConfig()
     # Cabai hijau tipis di tengah latar daun hijau + sedikit ujung kecokelatan di atas (skenario CHILI-007)

@@ -370,9 +370,31 @@ def _select_auto_delete_overrides_for_session(
 
 def _extract_closed_override_events(
     all_override_rows: list[dict],
+    all_manual_rows: list[dict] | None = None,
 ) -> list[tuple[str, str, BoundingBox]]:
     """Mengekstrak daftar event penutupan/penghapusan track (action='delete') beserta waktu sesinya
-    agar track yang ditutup/dipetik tidak pernah dipakai ulang ID-nya oleh cabai baru."""
+    agar track yang ditutup/dipetik tidak pernah dipakai ulang ID-nya oleh cabai baru.
+
+    Pengecualian: jika pada SESI YANG SAMA pengguna juga menggambar kotak manual pengganti
+    di dekat kotak yang dihapus (IoU >= 0.15 atau jarak centroid <= 0.035), itu diperlakukan
+    sebagai reposisi/perbaikan posisi kotak (bukan buah dipetik), sehingga ID track lama tetap menyambung."""
+    manual_by_session: dict[tuple[str, str], list[BoundingBox]] = {}
+    for mrow in all_manual_rows or []:
+        m_date = str(mrow.get("capture_date") or "")
+        m_time = str(mrow.get("session_time") or "")
+        if not m_date:
+            continue
+        try:
+            mb = BoundingBox(
+                x1=float(mrow["bbox_x1"]),
+                y1=float(mrow["bbox_y1"]),
+                x2=float(mrow["bbox_x2"]),
+                y2=float(mrow["bbox_y2"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        manual_by_session.setdefault((m_date, m_time), []).append(mb)
+
     events: list[tuple[str, str, BoundingBox]] = []
     for row in all_override_rows:
         if str(row.get("action") or "").strip().lower() != "delete":
@@ -390,6 +412,13 @@ def _extract_closed_override_events(
             )
         except (KeyError, TypeError, ValueError):
             continue
+        same_session_manuals = manual_by_session.get((r_date, r_time), [])
+        is_reposition = any(
+            bbox.iou(mb) >= 0.15 or bbox.centroid_distance(mb) <= 0.035
+            for mb in same_session_manuals
+        )
+        if is_reposition:
+            continue
         events.append((r_date, r_time, bbox))
     return events
 
@@ -405,12 +434,14 @@ def _select_manual_raw_for_session(
     1) Kotak manual yang digambar langsung pada sesi ini, PLUS
     2) Warisan (carry-forward) kotak manual dari sesi/hari sebelumnya agar buah yang sama
        otomatis tetap terhitung & ter-track antar sesi (08:00 -> 13:00 -> 17:00)
-       selama buah tersebut belum dideteksi otomatis oleh RT-DETR (IoU < 0.30)
-       dan belum ditutup/dihapus oleh override 'delete' yang lebih baru.
+       selama buah tersebut belum dideteksi otomatis oleh RT-DETR (IoU < 0.30),
+       belum digantikan oleh kotak manual baru pada sesi ini, dan belum ditutup/dihapus.
     """
     current_rows = []
     earlier_rows = []
-    close_events = _extract_closed_override_events(all_override_rows or [])
+    # Untuk memblokir kotak warisan lama yang memang dihapus di sesi antara r_key dan sess_key,
+    # pakai seluruh delete overrides (termasuk yang disertai reposisi agar kotak lama yang meleset ikut terganti)
+    all_delete_events = _extract_closed_override_events(all_override_rows or [], all_manual_rows=None)
     sess_key = (session_date, session_time)
 
     for row in all_manual_rows:
@@ -441,15 +472,21 @@ def _select_manual_raw_for_session(
             continue
         det = converted[0]
         # Jika kotak manual lama ini sudah ditutup/dihapus di sesi antara r_key dan sess_key, jangan wariskan lagi
+        # (kecuali jika delete terjadi di sesi yang SAMA dengan pembuatan kotak manual ini — itu berarti user
+        # menghapus false-positive RT-DETR lalu langsung menggambar kotak manual baru di sesi tsb)
         if any(
-            r_key <= (ov_date, ov_time) <= sess_key and det.bbox.iou(ov_bbox) >= 0.50
-            for ov_date, ov_time, ov_bbox in close_events
+            r_key < (ov_date, ov_time) <= sess_key and det.bbox.iou(ov_bbox) >= 0.50
+            for ov_date, ov_time, ov_bbox in all_delete_events
         ):
             continue
         # Jika RT-DETR di sesi baru ini sudah mendeteksi buahnya sendiri, tidak perlu dobel
         if any(det.bbox.iou(a.bbox) >= 0.30 for a in auto_dets):
             continue
-        if any(det.bbox.iou(prev.bbox) >= 0.40 for prev in selected):
+        # Jika kotak manual sesi ini sudah mereposisi buah yang sama (dekat/tumpang tindih), skip warisan lama
+        if any(
+            det.bbox.iou(prev.bbox) >= 0.15 or det.bbox.centroid_distance(prev.bbox) <= 0.025
+            for prev in selected
+        ):
             continue
         selected.append(det)
 
@@ -819,7 +856,7 @@ def run_cloud_pipeline(
             target_date=resolved_date,
             config=config,
             generated_at_epoch_sec=epoch_sec,
-            closed_override_events=_extract_closed_override_events(all_override_rows),
+            closed_override_events=_extract_closed_override_events(all_override_rows, all_manual_rows),
         )
 
         # Render overlay GrabCut memakai nomor Track ID terkunci (CHILI-001 -> #1, dst.)
@@ -1155,7 +1192,7 @@ def sync_manual_boxes_supabase(
             target_date=resolved_date,
             config=config,
             generated_at_epoch_sec=epoch_sec,
-            closed_override_events=_extract_closed_override_events(override_rows),
+            closed_override_events=_extract_closed_override_events(override_rows, manual_rows),
         )
 
         # Render & upload overlay GrabCut memakai nomor Track ID terkunci (CHILI-001 -> #1, dst.)
