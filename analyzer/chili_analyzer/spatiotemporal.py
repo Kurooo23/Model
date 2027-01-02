@@ -505,7 +505,7 @@ def build_spatiotemporal_report(
     for ov_date, ov_time, ov_bbox in raw_close_events:
         ov_sess = sessions_by_key.get((ov_date, ov_time))
         if ov_sess is not None and any(
-            d.bbox.iou(ov_bbox) >= 0.15 or d.bbox.centroid_distance(ov_bbox) <= 0.035
+            d.bbox.iou(ov_bbox) >= 0.15 or d.bbox.centroid_distance(ov_bbox) <= 0.045
             for d in ov_sess.detections
         ):
             continue

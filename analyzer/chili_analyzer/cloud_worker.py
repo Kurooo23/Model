@@ -414,7 +414,7 @@ def _extract_closed_override_events(
             continue
         same_session_manuals = manual_by_session.get((r_date, r_time), [])
         is_reposition = any(
-            bbox.iou(mb) >= 0.15 or bbox.centroid_distance(mb) <= 0.035
+            bbox.iou(mb) >= 0.15 or bbox.centroid_distance(mb) <= 0.045
             for mb in same_session_manuals
         )
         if is_reposition:

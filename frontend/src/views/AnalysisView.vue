@@ -56,6 +56,10 @@ const detectionOverrides = computed(() => analysisPayload.value?.detectionOverri
 const selectedBox = ref(null)
 const highlightedTrackId = ref(null)
 let highlightTimer = null
+const editingRect = ref(null) // { x1, y1, x2, y2 } saat pengguna menggeser / mengubah ukuran kotak terpilih
+const hasBoxEdit = ref(false)
+const isSavingBoxEdit = ref(false)
+let activeBoxDrag = null // { mode: 'move'|'nw'|'ne'|'sw'|'se', startPt, startRect }
 const isSavingOverride = ref(false)
 const isSyncingSupabase = ref(false)
 
@@ -422,10 +426,210 @@ function formatOverrideAction(action) {
   return action
 }
 
+function selectBoxForEdit(item) {
+  selectedBox.value = item
+  highlightedTrackId.value = item ? item.trackId : null
+  editingRect.value = item?.bbox ? { ...item.bbox } : null
+  hasBoxEdit.value = false
+}
+
 function handleBoxClick(item) {
   if (isDrawingMode.value) return
-  selectedBox.value = selectedBox.value?.key === item.key ? null : item
-  highlightedTrackId.value = selectedBox.value ? selectedBox.value.trackId : null
+  if (selectedBox.value?.key === item.key) {
+    selectBoxForEdit(null)
+  } else {
+    selectBoxForEdit(item)
+  }
+}
+
+function resetBoxEdit() {
+  if (!selectedBox.value?.bbox) {
+    editingRect.value = null
+    hasBoxEdit.value = false
+    return
+  }
+  editingRect.value = { ...selectedBox.value.bbox }
+  hasBoxEdit.value = false
+}
+
+function onWindowBoxPointerMove(event) {
+  if (!activeBoxDrag) return
+  const pt = getNormalizedPointer(event)
+  if (!pt) return
+  const { mode, startPt, startRect } = activeBoxDrag
+  const dx = pt.x - startPt.x
+  const dy = pt.y - startPt.y
+  const minSize = 0.008
+  let { x1, y1, x2, y2 } = startRect
+
+  if (mode === 'move') {
+    const w = startRect.x2 - startRect.x1
+    const h = startRect.y2 - startRect.y1
+    const nx1 = Math.max(0, Math.min(1 - w, startRect.x1 + dx))
+    const ny1 = Math.max(0, Math.min(1 - h, startRect.y1 + dy))
+    x1 = nx1
+    y1 = ny1
+    x2 = nx1 + w
+    y2 = ny1 + h
+  } else {
+    if (mode.includes('w')) x1 = Math.max(0, Math.min(startRect.x2 - minSize, startRect.x1 + dx))
+    if (mode.includes('e')) x2 = Math.min(1, Math.max(startRect.x1 + minSize, startRect.x2 + dx))
+    if (mode.includes('n')) y1 = Math.max(0, Math.min(startRect.y2 - minSize, startRect.y1 + dy))
+    if (mode.includes('s')) y2 = Math.min(1, Math.max(startRect.y1 + minSize, startRect.y2 + dy))
+  }
+
+  editingRect.value = {
+    x1: Number(x1.toFixed(6)),
+    y1: Number(y1.toFixed(6)),
+    x2: Number(x2.toFixed(6)),
+    y2: Number(y2.toFixed(6)),
+  }
+  hasBoxEdit.value = true
+}
+
+function stopBoxEditDrag() {
+  if (!activeBoxDrag) return
+  activeBoxDrag = null
+  window.removeEventListener('pointermove', onWindowBoxPointerMove)
+  window.removeEventListener('pointerup', stopBoxEditDrag)
+  window.removeEventListener('pointercancel', stopBoxEditDrag)
+}
+
+function startBoxEditDrag(event, mode) {
+  if (isDrawingMode.value || isSavingBoxEdit.value || !selectedBox.value) return
+  if (event.button !== undefined && event.button !== 0) return
+  const pt = getNormalizedPointer(event)
+  const baseRect = editingRect.value || selectedBox.value.bbox
+  if (!pt || !baseRect) return
+  event.preventDefault()
+  event.stopPropagation()
+  hoveredTrack.value = null
+  activeBoxDrag = {
+    mode,
+    startPt: pt,
+    startRect: { ...baseRect },
+  }
+  window.addEventListener('pointermove', onWindowBoxPointerMove)
+  window.addEventListener('pointerup', stopBoxEditDrag)
+  window.addEventListener('pointercancel', stopBoxEditDrag)
+}
+
+async function saveEditedBoxPosition() {
+  const item = selectedBox.value
+  const newBbox = editingRect.value
+  const sess = activeVisualSession.value
+  if (!item || !newBbox || !sess || !hasBoxEdit.value || isSavingBoxEdit.value) return
+
+  if (newBbox.x2 - newBbox.x1 < 0.006 || newBbox.y2 - newBbox.y1 < 0.006) {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message: 'Ukuran kotak terlalu kecil — perbesar sedikit melingkupi buah cabai.',
+    }
+    return
+  }
+
+  isSavingBoxEdit.value = true
+  manualBoxFeedback.value = {
+    tone: 'info',
+    message: `Menyimpan posisi baru ${item.trackId} & menghitung ulang GrabCut...`,
+  }
+
+  const isOwnSameSessionManual =
+    item.isManual &&
+    Boolean(item.manualId) &&
+    sessionManualBoxes.value.some((mb) => String(mb.id) === String(item.manualId))
+
+  try {
+    if (isSupabaseEnabled) {
+      if (isOwnSameSessionManual) {
+        await deleteSupabaseManualBox(item.manualId)
+        await addSupabaseManualBox({
+          date: sess.date,
+          sessionTime: sess.sessionTime,
+          bbox: newBbox,
+          note: `${item.trackId || ''} (edited)`.trim(),
+        })
+      } else {
+        const alreadyDeleted = sessionOverrides.value.some(
+          (ov) => ov.action === 'delete' && computeBoxIou(item.bbox, ov.bbox) >= 0.45,
+        )
+        if (!alreadyDeleted) {
+          await addSupabaseDetectionOverride({
+            date: sess.date,
+            sessionTime: sess.sessionTime,
+            bbox: item.bbox,
+            action: 'delete',
+            note: `${item.trackId || ''} (reposition)`.trim(),
+          })
+        }
+        await addSupabaseManualBox({
+          date: sess.date,
+          sessionTime: sess.sessionTime,
+          bbox: newBbox,
+          note: `${item.trackId || ''} (reposition)`.trim(),
+        })
+      }
+      selectBoxForEdit(null)
+      isSavingBoxEdit.value = false
+      await triggerSupabaseSync(false)
+      return
+    }
+
+    if (isOwnSameSessionManual) {
+      const query = new URLSearchParams({ date: sess.date })
+      await fetch(
+        buildApiUrl(`/analysis/manual-boxes/${encodeURIComponent(item.manualId)}?${query.toString()}`),
+        { method: 'DELETE' },
+      )
+    } else {
+      await fetch(buildApiUrl('/analysis/detection-overrides'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          date: sess.date,
+          sessionTime: sess.sessionTime,
+          bbox: item.bbox,
+          action: 'delete',
+          note: `${item.trackId || ''} (reposition)`.trim(),
+        }),
+      })
+    }
+
+    const res = await fetch(buildApiUrl('/analysis/manual-boxes'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        date: sess.date,
+        sessionTime: sess.sessionTime,
+        imagePath: sess.imagePath,
+        bbox: newBbox,
+      }),
+    })
+    const payload = await res.json()
+    if (!res.ok || !payload.ok) {
+      manualBoxFeedback.value = {
+        tone: 'error',
+        message: payload.message || 'Gagal menyimpan posisi baru kotak.',
+      }
+      return
+    }
+    selectBoxForEdit(null)
+    await fetchAnalysisData()
+    manualBoxFeedback.value = {
+      tone: 'ok',
+      message: `Posisi baru ${item.trackId} berhasil disimpan & dihitung ulang.`,
+    }
+  } catch (err) {
+    manualBoxFeedback.value = {
+      tone: 'error',
+      message:
+        err instanceof Error
+          ? `Gagal menyimpan posisi kotak: ${err.message}`
+          : 'Gagal menyimpan posisi kotak.',
+    }
+  } finally {
+    isSavingBoxEdit.value = false
+  }
 }
 
 function isTrackInActiveSession(trackId) {
@@ -449,9 +653,8 @@ function focusTrackBox(trackId) {
     return
   }
 
-  selectedBox.value = target
+  selectBoxForEdit(target)
   hoveredTrack.value = target
-  highlightedTrackId.value = trackId
   if (highlightTimer) clearTimeout(highlightTimer)
   highlightTimer = setTimeout(() => {
     highlightedTrackId.value = null
@@ -716,6 +919,7 @@ function toggleDrawingMode() {
   dragStart.value = null
   draftRect.value = null
   if (isDrawingMode.value) {
+    selectBoxForEdit(null)
     hoveredTrack.value = null
     manualBoxFeedback.value = {
       tone: 'info',
@@ -1218,6 +1422,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   systemStatus.stopPolling()
+  stopBoxEditDrag()
   if (highlightTimer) {
     clearTimeout(highlightTimer)
     highlightTimer = null
@@ -1602,12 +1807,42 @@ onBeforeUnmount(() => {
           </div>
 
           <div
+            v-if="selectedBox && editingRect && !isDrawingMode"
+            class="visual-edit-box"
+            :style="{
+              left: `${editingRect.x1 * 100}%`,
+              top: `${editingRect.y1 * 100}%`,
+              width: `${Math.max(0.6, (editingRect.x2 - editingRect.x1) * 100)}%`,
+              height: `${Math.max(0.6, (editingRect.y2 - editingRect.y1) * 100)}%`,
+            }"
+            title="Seret kotak untuk memindahkan, atau tarik titik sudut untuk ubah ukuran"
+            @pointerdown="startBoxEditDrag($event, 'move')"
+          >
+            <span
+              class="visual-edit-box__handle visual-edit-box__handle--nw"
+              @pointerdown="startBoxEditDrag($event, 'nw')"
+            ></span>
+            <span
+              class="visual-edit-box__handle visual-edit-box__handle--ne"
+              @pointerdown="startBoxEditDrag($event, 'ne')"
+            ></span>
+            <span
+              class="visual-edit-box__handle visual-edit-box__handle--sw"
+              @pointerdown="startBoxEditDrag($event, 'sw')"
+            ></span>
+            <span
+              class="visual-edit-box__handle visual-edit-box__handle--se"
+              @pointerdown="startBoxEditDrag($event, 'se')"
+            ></span>
+          </div>
+
+          <div
             v-if="selectedBox && !isDrawingMode"
             class="visual-spotlight-pin"
             :class="{ 'visual-spotlight-pin--pulse': highlightedTrackId === selectedBox.trackId }"
             :style="{
-              left: `${((selectedBox.bbox.x1 + selectedBox.bbox.x2) / 2) * 100}%`,
-              top: `${selectedBox.bbox.y1 * 100}%`,
+              left: `${(((editingRect || selectedBox.bbox).x1 + (editingRect || selectedBox.bbox).x2) / 2) * 100}%`,
+              top: `${(editingRect || selectedBox.bbox).y1 * 100}%`,
             }"
             aria-hidden="true"
           >
@@ -1661,7 +1896,7 @@ onBeforeUnmount(() => {
               <span>Koreksi:</span>
               <strong>{{ formatOverrideAction(hoveredTrack.pendingOverrideAction) }}</strong>
             </p>
-            <p class="visual-tooltip__hint">Klik kotak untuk ubah status / hapus</p>
+            <p class="visual-tooltip__hint">Klik kotak untuk geser, ubah ukuran, atau hapus</p>
           </div>
         </div>
 
@@ -1673,8 +1908,29 @@ onBeforeUnmount(() => {
               <template v-if="selectedBox.variety">({{ formatVarietyName(selectedBox.variety) }})</template>
               · <strong>{{ selectedBox.stage }}</strong>
             </span>
+            <span class="box-action-bar__hint">
+              {{ hasBoxEdit ? '· Posisi diubah — klik Simpan Posisi Baru' : '· Seret kotak / sudut di foto untuk kalibrasi posisi' }}
+            </span>
           </div>
           <div class="box-action-bar__buttons">
+            <button
+              v-if="hasBoxEdit"
+              type="button"
+              class="btn btn--primary box-action-bar__btn"
+              :disabled="isSavingBoxEdit"
+              @click="saveEditedBoxPosition"
+            >
+              {{ isSavingBoxEdit ? 'Menyimpan...' : '✓ Simpan Posisi Baru' }}
+            </button>
+            <button
+              v-if="hasBoxEdit"
+              type="button"
+              class="btn btn--secondary box-action-bar__btn"
+              :disabled="isSavingBoxEdit"
+              @click="resetBoxEdit"
+            >
+              Batal Geser
+            </button>
             <button
               v-if="selectedBox.isAnomaly"
               type="button"
@@ -1707,7 +1963,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="btn btn--danger-outline box-action-bar__btn"
                 :disabled="isSavingManualBox"
-                @click="removeManualBox(selectedBox.manualId); selectedBox = null"
+                @click="removeManualBox(selectedBox.manualId); selectBoxForEdit(null)"
               >
                 {{
                   sessionManualBoxes.some((mb) => String(mb.id) === String(selectedBox.manualId))
@@ -1729,7 +1985,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="btn btn--secondary box-action-bar__btn"
-              @click="selectedBox = null"
+              @click="selectBoxForEdit(null)"
             >
               Tutup
             </button>
@@ -2639,7 +2895,59 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   pointer-events: none;
-  z-index: 6;
+  z-index: 8;
+}
+
+.visual-edit-box {
+  position: absolute;
+  border: 2px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.22);
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.45);
+  cursor: move;
+  z-index: 7;
+  touch-action: none;
+  box-sizing: border-box;
+}
+
+.visual-edit-box__handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  background: #ffffff;
+  border: 2px solid #0284c7;
+  border-radius: 2px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  z-index: 9;
+}
+
+.visual-edit-box__handle--nw {
+  top: -6px;
+  left: -6px;
+  cursor: nwse-resize;
+}
+
+.visual-edit-box__handle--ne {
+  top: -6px;
+  right: -6px;
+  cursor: nesw-resize;
+}
+
+.visual-edit-box__handle--sw {
+  bottom: -6px;
+  left: -6px;
+  cursor: nesw-resize;
+}
+
+.visual-edit-box__handle--se {
+  bottom: -6px;
+  right: -6px;
+  cursor: nwse-resize;
+}
+
+.box-action-bar__hint {
+  font-size: 0.82rem;
+  color: #0369a1;
+  font-weight: 500;
 }
 
 .visual-spotlight-pin__badge {
