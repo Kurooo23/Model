@@ -91,11 +91,13 @@ def auto_white_balance(image_bgr: np.ndarray) -> np.ndarray:
 def segment_chili_grabcut_detailed(
     image_bgr: np.ndarray,
     bbox: BoundingBox,
-    margin_ratio: float = 0.15,
+    margin_ratio: float = 0.30,
     iter_count: int = 5,
     morph_kernel_size: int = 3,
 ) -> GrabCutSegmentDetail:
-    """Memotong citra di sekitar bounding box (+margin), lalu menjalankan GrabCut + morfologi."""
+    """Memotong citra di sekitar bounding box (+margin background), lalu menjalankan
+    GrabCut berbasis masker adaptif warna CIE L*a*b* (GC_INIT_WITH_MASK) + morfologi
+    + filter komponen utama agar baik cabai tegak maupun miring/diagonal tersegmentasi utuh."""
     cv2 = _import_cv2()
     img_h, img_w = image_bgr.shape[:2]
 
@@ -106,8 +108,9 @@ def segment_chili_grabcut_detailed(
 
     bw = max(1, bx2 - bx1)
     bh = max(1, by2 - by1)
-    pad_x = max(2, int(round(bw * margin_ratio)))
-    pad_y = max(2, int(round(bh * margin_ratio)))
+    eff_margin = max(0.30, float(margin_ratio))
+    pad_x = max(8, int(round(bw * eff_margin)))
+    pad_y = max(8, int(round(bh * eff_margin)))
 
     cx1 = max(0, bx1 - pad_x)
     cy1 = max(0, by1 - pad_y)
@@ -131,7 +134,103 @@ def segment_chili_grabcut_detailed(
             inner_rect_px=(rect_x, rect_y, rect_w, rect_h),
         )
 
-    gc_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+    mx = rect_x + rect_w // 2
+    my = rect_y + rect_h // 2
+
+    # Inisialisasi GC_INIT_WITH_MASK adaptif warna CIE L*a*b*:
+    # 1) Estimasi warna inti kulit cabai dari pusat kotak (mengabaikan kilap putih L*>85)
+    # 2) Tandai piksel di dalam kotak yang identik dengan tembok/latar luar sebagai GC_PR_BGD
+    # 3) Tandai tubuh cabai yang terhubung dengan piksel inti (baik tegak maupun diagonal) sebagai GC_FGD
+    #    dengan batas <= 32% luas bbox agar daun hijau di sekitar tidak ikut terseeding
+    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+    l_ch = lab[:, :, 0] * (100.0 / 255.0)
+    a_ch = lab[:, :, 1] - 128.0
+    b_ch = lab[:, :, 2] - 128.0
+
+    srx = max(2, int(round(rect_w * 0.20)))
+    sry = max(2, int(round(rect_h * 0.20)))
+    c_y1, c_y2 = max(rect_y, my - sry), min(rect_y + rect_h, my + sry + 1)
+    c_x1, c_x2 = max(rect_x, mx - srx), min(rect_x + rect_w, mx + srx + 1)
+    core_l = l_ch[c_y1:c_y2, c_x1:c_x2]
+    core_a = a_ch[c_y1:c_y2, c_x1:c_x2]
+    core_b = b_ch[c_y1:c_y2, c_x1:c_x2]
+    core_chroma = np.sqrt(core_a * core_a + core_b * core_b)
+    valid_core = (core_l < 85.0) & (core_chroma > 6.0)
+    if int(valid_core.sum()) < 5:
+        valid_core = np.ones_like(core_l, dtype=bool)
+    med_l = float(np.median(core_l[valid_core]))
+    med_a = float(np.median(core_a[valid_core]))
+    med_b = float(np.median(core_b[valid_core]))
+
+    d_core = np.sqrt(((l_ch - med_l) * 0.35) ** 2 + (a_ch - med_a) ** 2 + (b_ch - med_b) ** 2)
+
+    in_box = np.zeros((crop_h, crop_w), dtype=bool)
+    in_box[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = True
+    out_box = ~in_box
+
+    bg_l = float(np.median(l_ch[out_box]))
+    bg_a = float(np.median(a_ch[out_box]))
+    bg_b = float(np.median(b_ch[out_box]))
+    d_bg = np.sqrt(((l_ch - bg_l) * 0.35) ** 2 + (a_ch - bg_a) ** 2 + (b_ch - bg_b) ** 2)
+
+    gc_mask = np.full((crop_h, crop_w), cv2.GC_BGD, dtype=np.uint8)
+    gc_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = cv2.GC_PR_FGD
+
+    wall_like = in_box & (d_bg < 8.5) & (d_core > 14.0)
+    gc_mask[wall_like] = cv2.GC_PR_BGD
+
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (max(3, morph_kernel_size), max(3, morph_kernel_size))
+    )
+
+    core_d = d_core[c_y1:c_y2, c_x1:c_x2]
+    best_flat = int(np.argmin(core_d))
+    best_dy, best_dx = divmod(best_flat, max(1, core_d.shape[1]))
+    anchor_y = c_y1 + best_dy
+    anchor_x = c_x1 + best_dx
+
+    chili_like = (in_box & (d_core < 9.5)).astype(np.uint8)
+    cv2.ellipse(
+        chili_like,
+        (anchor_x, anchor_y),
+        (max(1, int(round(rect_w * 0.07))), max(1, int(round(rect_h * 0.09)))),
+        0,
+        0,
+        360,
+        1,
+        -1,
+    )
+    _, cc_lbl, _, _ = cv2.connectedComponentsWithStats(chili_like, connectivity=8)
+    c_lbl = int(cc_lbl[anchor_y, anchor_x])
+    inner_area = max(1, rect_w * rect_h)
+    if c_lbl > 0:
+        fg_seed = cc_lbl == c_lbl
+        if int(fg_seed.sum()) > 40:
+            fg_seed = cv2.erode(fg_seed.astype(np.uint8), kernel, iterations=1) > 0
+        if int(fg_seed.sum()) > inner_area * 0.32:
+            thr = float(np.percentile(d_core[fg_seed], 52))
+            fg_seed = fg_seed & (d_core <= thr)
+            if int(fg_seed.sum()) > 30:
+                fg_seed = cv2.erode(fg_seed.astype(np.uint8), kernel, iterations=1) > 0
+        inner_safe = np.zeros((crop_h, crop_w), dtype=bool)
+        if rect_w > 4 and rect_h > 4:
+            inner_safe[rect_y + 2 : rect_y + rect_h - 2, rect_x + 2 : rect_x + rect_w - 2] = True
+        else:
+            inner_safe = in_box
+        gc_mask[fg_seed & inner_safe] = cv2.GC_FGD
+
+    if int(np.sum(gc_mask == cv2.GC_FGD)) < 3:
+        cv2.ellipse(
+            gc_mask,
+            (anchor_x, anchor_y),
+            (max(1, int(round(rect_w * 0.07))), max(1, int(round(rect_h * 0.09)))),
+            0,
+            0,
+            360,
+            int(cv2.GC_FGD),
+            -1,
+        )
+
     bgd_model = np.zeros((1, 65), dtype=np.float64)
     fgd_model = np.zeros((1, 65), dtype=np.float64)
 
@@ -139,11 +238,11 @@ def segment_chili_grabcut_detailed(
         cv2.grabCut(
             crop,
             gc_mask,
-            (rect_x, rect_y, rect_w, rect_h),
+            None,
             bgd_model,
             fgd_model,
             max(1, iter_count),
-            cv2.GC_INIT_WITH_RECT,
+            cv2.GC_INIT_WITH_MASK,
         )
         fg_mask = np.where(
             (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
@@ -156,23 +255,25 @@ def segment_chili_grabcut_detailed(
 
     # Rapikan kontur masker biner dengan operasi morfologi (opening lalu closing)
     if morph_kernel_size >= 3:
-        kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (morph_kernel_size, morph_kernel_size)
-        )
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
 
-    inner_area = max(1, rect_w * rect_h)
-    if int(fg_mask.sum()) / inner_area < 0.15:
-        # GrabCut kolaps (mis. cabai hijau tipis dikelilingi daun hijau pada margin sehingga
-        # piksel buah ikut terbuang sebagai background dan hanya tersisa beberapa piksel tepi/tangkai).
-        # Fallback ke masker inti elips di pusat bounding box agar tetap mengambil piksel kulit buah murni.
+    # Ambil hanya komponen utama yang menyentuh anchor buah (atau komponen terbesar)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_mask, connectivity=8)
+    if num_labels > 2:
+        a_lbl = int(labels[anchor_y, anchor_x])
+        if a_lbl > 0:
+            fg_mask = (labels == a_lbl).astype(np.uint8)
+        else:
+            largest_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            fg_mask = (labels == largest_lbl).astype(np.uint8)
+
+    if int(fg_mask.sum()) / inner_area < 0.08:
+        # Guard darurat jika GrabCut tetap kolaps ekstrem (< 8% luas bbox)
         fg_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
-        cx_in = rect_x + rect_w // 2
-        cy_in = rect_y + rect_h // 2
         ax_x = max(1, int(round(rect_w * 0.35)))
         ax_y = max(1, int(round(rect_h * 0.38)))
-        cv2.ellipse(fg_mask, (cx_in, cy_in), (ax_x, ax_y), 0, 0, 360, 1, -1)
+        cv2.ellipse(fg_mask, (mx, my), (ax_x, ax_y), 0, 0, 360, 1, -1)
         if int(fg_mask.sum()) == 0:
             fg_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = 1
 
