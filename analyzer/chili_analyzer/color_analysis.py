@@ -242,7 +242,7 @@ def normalize_variety_maturity_index(
 ) -> float:
     """Menormalisasi Im mentah suatu varietas ke skala standar harvest_target_index (default 40):
     Im_norm = (Im_raw / ripe_ref_index) * harvest_target_index.
-    Contoh Bara (ripe_ref_index=35): Im_raw=35 -> (35/35)*40 = 40.0 (Matang).
+    Contoh Bara (ripe_ref_index=33): Im_raw=33 -> (33/33)*40 = 40.0 (Matang).
     Contoh Pelita (ripe_ref_index=40): Im_raw=35 -> (35/40)*40 = 35.0 (Setengah Matang).
     """
     if ripe_ref_index <= 1e-6 or abs(ripe_ref_index - harvest_target_index) < 1e-6:

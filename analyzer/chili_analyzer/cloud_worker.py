@@ -1018,11 +1018,20 @@ def sync_manual_boxes_supabase(
             except ValueError:
                 s_epoch = epoch_sec
 
-            prev_sess = existing_report_sessions.get(key) or historical_fallback.get(key)
+            if s_date < resolved_date:
+                # Untuk tanggal sebelumnya, utamakan data terbaru di chili_observations (historical_fallback)
+                # agar hasil sync ulang hari sebelumnya (mis. ganti varietas/ref pot) otomatis terbawa ke hari ini.
+                prev_sess = historical_fallback.get(key) or existing_report_sessions.get(key)
+            else:
+                prev_sess = existing_report_sessions.get(key) or historical_fallback.get(key)
+            existing_sess = existing_report_sessions.get(key)
             raw_auto_dets = [
                 d for d in (prev_sess.detections if prev_sess else []) if d.source != "manual"
             ]
-            seg_url = prev_sess.segmented_image_url if prev_sess else None
+            seg_url = (
+                (existing_sess.segmented_image_url if existing_sess else None)
+                or (prev_sess.segmented_image_url if prev_sess else None)
+            )
 
             # Bersihkan dulu auto_dets dari bekas kotak manual yang pernah ter-load sebagai 'auto'
             # DAN terapkan warisan 'delete' false-positive sebelum memilih kotak manual warisan

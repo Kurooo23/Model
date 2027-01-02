@@ -96,7 +96,7 @@ const activeVisualSession = computed(() => {
 // Penanda varietas tiap pot (Umum / Bara / Pelita / Juwita) yang bisa diatur langsung dari web
 const varietyOptions = [
   { value: 'umum', label: 'Umum / Standar (ref 40 → 40)' },
-  { value: 'bara', label: 'Bara (ref 35 → 40)' },
+  { value: 'bara', label: 'Bara (ref 33 → 40)' },
   { value: 'pelita', label: 'Pelita (ref 40 → 40)' },
   { value: 'juwita', label: 'Juwita (ref 32 → 40)' },
 ]

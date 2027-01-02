@@ -21,7 +21,7 @@
   "anomalyDarkRatioThreshold": 0.45,
   "potZones": [
     { "id": "Pot C", "variety": "umum", "xMin": 0.0, "xMax": 0.40, "ripeRefIndex": 40.0, "unripeThresholdIndex": 0.0 },
-    { "id": "Pot B", "variety": "bara", "xMin": 0.40, "xMax": 0.77, "ripeRefIndex": 35.0, "unripeThresholdIndex": 0.0 },
+    { "id": "Pot B", "variety": "bara", "xMin": 0.40, "xMax": 0.77, "ripeRefIndex": 33.0, "unripeThresholdIndex": 0.0 },
     { "id": "Pot A", "variety": "pelita", "xMin": 0.77, "xMax": 1.0, "ripeRefIndex": 40.0, "unripeThresholdIndex": 0.0 }
   ],
   "classes": [

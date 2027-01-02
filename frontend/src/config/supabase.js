@@ -97,7 +97,7 @@ export async function checkSupabaseHealth() {
 
 export const VARIETY_PRESETS = {
   umum: { label: 'Umum / Standar', ripeRefIndex: 40, unripeThresholdIndex: 0 },
-  bara: { label: 'Bara', ripeRefIndex: 35, unripeThresholdIndex: 0 },
+  bara: { label: 'Bara', ripeRefIndex: 33, unripeThresholdIndex: 0 },
   pelita: { label: 'Pelita', ripeRefIndex: 40, unripeThresholdIndex: 0 },
   juwita: { label: 'Juwita', ripeRefIndex: 32, unripeThresholdIndex: 4 },
 }

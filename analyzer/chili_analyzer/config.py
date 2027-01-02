@@ -24,8 +24,8 @@ class ClassSpec:
 VARIETY_PROFILES: dict[str, dict[str, float]] = {
     # Umum / Standar: rumus asli Mao dkk. (2025) murni tanpa faktor koreksi varietas (Im_norm = Im_raw, matang >= 40)
     "umum": {"ripe_ref_index": 40.0, "unripe_threshold_index": 0.0},
-    # Cabai Rawit Bara: hijau tua -> hijau kecokelatan/oranye -> merah tua mengkilap (Im_raw >= 35 -> skala 40)
-    "bara": {"ripe_ref_index": 35.0, "unripe_threshold_index": 0.0},
+    # Cabai Rawit Bara: hijau tua -> hijau kecokelatan/oranye -> merah-jingga mengkilap (Im_raw >= 33 -> skala 40)
+    "bara": {"ripe_ref_index": 33.0, "unripe_threshold_index": 0.0},
     # Cabai Rawit Pelita F1: hijau gelap -> kemerahan/oranye -> merah menyala (skala standar 40)
     "pelita": {"ripe_ref_index": 40.0, "unripe_threshold_index": 0.0},
     # Cabai Rawit Juwita 25 F1 (tipe rawit putih): putih kekuningan (Im_norm < 4) -> oranye -> merah cerah (Im_raw >= 32 -> skala 40)
@@ -65,7 +65,7 @@ def _default_pot_zones() -> list[PotZone]:
     # Pot C (kiri, Umum/Standar) | Pot B (tengah, Bara) | Pot A (kanan, Pelita)
     return [
         PotZone(id="Pot C", variety="umum", x_min=0.0, x_max=0.40, ripe_ref_index=40.0, unripe_threshold_index=0.0),
-        PotZone(id="Pot B", variety="bara", x_min=0.40, x_max=0.77, ripe_ref_index=35.0, unripe_threshold_index=0.0),
+        PotZone(id="Pot B", variety="bara", x_min=0.40, x_max=0.77, ripe_ref_index=33.0, unripe_threshold_index=0.0),
         PotZone(id="Pot A", variety="pelita", x_min=0.77, x_max=1.0, ripe_ref_index=40.0, unripe_threshold_index=0.0),
     ]
 
@@ -108,7 +108,7 @@ class AnalyzerConfig:
     # Ambang target global tetap 40.0 sesuai Proposal TA.
     # Masing-masing pot pada pot_zones menormalisasi Im_raw ke skala standar 40:
     #   Im_norm = (Im_raw / pot.ripe_ref_index) * harvest_target_index
-    # Contoh: Pot Bara (ripe_ref_index=35) -> Im_raw=35 menjadi (35/35)*40 = 40 (Matang);
+    # Contoh: Pot Bara (ripe_ref_index=33) -> Im_raw=33 menjadi (33/33)*40 = 40 (Matang);
     #         Pot Pelita (ripe_ref_index=40) -> Im_raw=40 menjadi (40/40)*40 = 40 (Matang).
     enable_grabcut_color: bool = True
     grabcut_margin_ratio: float = 0.15

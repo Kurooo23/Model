@@ -17,7 +17,7 @@ const VALID_OVERRIDE_ACTIONS = new Set(['delete', 'not_anomaly', 'mark_anomaly']
 
 const VARIETY_PRESETS = {
   umum: { ripeRefIndex: 40.0, unripeThresholdIndex: 0.0 },
-  bara: { ripeRefIndex: 35.0, unripeThresholdIndex: 0.0 },
+  bara: { ripeRefIndex: 33.0, unripeThresholdIndex: 0.0 },
   pelita: { ripeRefIndex: 40.0, unripeThresholdIndex: 0.0 },
   juwita: { ripeRefIndex: 32.0, unripeThresholdIndex: 4.0 },
 };
