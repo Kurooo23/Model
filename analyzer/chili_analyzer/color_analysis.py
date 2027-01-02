@@ -141,15 +141,39 @@ def segment_chili_grabcut_adaptive(
     a_ch = lab[:, :, 1] - 128.0
     b_ch = lab[:, :, 2] - 128.0
 
-    srx = max(2, int(round(rect_w * 0.18)))
-    sry = max(2, int(round(rect_h * 0.18)))
+    in_box = np.zeros((crop_h, crop_w), dtype=bool)
+    in_box[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = True
+    out_box = ~in_box
+    if int(out_box.sum()) >= 5:
+        bg_l = float(np.median(l_ch[out_box]))
+        bg_a = float(np.median(a_ch[out_box]))
+        bg_b = float(np.median(b_ch[out_box]))
+    else:
+        bg_l = float(np.median(l_ch))
+        bg_a = float(np.median(a_ch))
+        bg_b = float(np.median(b_ch))
+
+    d_bg = np.sqrt(
+        ((l_ch - bg_l) * 0.65) ** 2 + ((a_ch - bg_a) * 1.3) ** 2 + (b_ch - bg_b) ** 2
+    )
+
+    srx = max(2, int(round(rect_w * 0.26)))
+    sry = max(2, int(round(rect_h * 0.26)))
     c_y1, c_y2 = max(rect_y, my - sry), min(rect_y + rect_h, my + sry + 1)
     c_x1, c_x2 = max(rect_x, mx - srx), min(rect_x + rect_w, mx + srx + 1)
     core_l = l_ch[c_y1:c_y2, c_x1:c_x2]
     core_a = a_ch[c_y1:c_y2, c_x1:c_x2]
     core_b = b_ch[c_y1:c_y2, c_x1:c_x2]
     core_chroma = np.sqrt(core_a * core_a + core_b * core_b)
-    valid_core = (core_l < 85.0) & (core_chroma > 6.0)
+    core_dbg = d_bg[c_y1:c_y2, c_x1:c_x2]
+    not_glare = core_l < 85.0
+    if int(not_glare.sum()) >= 5:
+        dbg_thr = max(6.0, float(np.percentile(core_dbg[not_glare], 60)))
+        valid_core = not_glare & (core_dbg >= dbg_thr)
+    else:
+        valid_core = np.zeros_like(core_l, dtype=bool)
+    if int(valid_core.sum()) < 5:
+        valid_core = (core_l < 85.0) & (core_chroma > 5.0)
     if int(valid_core.sum()) < 5:
         valid_core = np.ones_like(core_l, dtype=bool)
     med_l = float(np.median(core_l[valid_core]))
@@ -160,9 +184,6 @@ def segment_chili_grabcut_adaptive(
     d_core = np.sqrt(
         ((l_ch - med_l) * 0.60) ** 2 + ((a_ch - med_a) * 1.4) ** 2 + (b_ch - med_b) ** 2
     )
-
-    in_box = np.zeros((crop_h, crop_w), dtype=bool)
-    in_box[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = True
 
     # Default isi bbox = GC_PR_BGD (anti-bocor ke kayu/beton/tembok), hanya piksel sewarna cabai -> GC_PR_FGD
     gc_mask = np.full((crop_h, crop_w), cv2.GC_BGD, dtype=np.uint8)
@@ -180,7 +201,7 @@ def segment_chili_grabcut_adaptive(
         cv2.MORPH_ELLIPSE, (max(3, morph_kernel_size), max(3, morph_kernel_size))
     )
 
-    core_d = d_core[c_y1:c_y2, c_x1:c_x2]
+    core_d = d_core[c_y1:c_y2, c_x1:c_x2] - 0.15 * core_dbg
     best_flat = int(np.argmin(core_d))
     best_dy, best_dx = divmod(best_flat, max(1, core_d.shape[1]))
     anchor_y = c_y1 + best_dy
@@ -263,7 +284,7 @@ def segment_chili_grabcut_adaptive(
             largest_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
             fg_mask = (labels == largest_lbl).astype(np.uint8)
 
-    if int(fg_mask.sum()) / inner_area < 0.08:
+    if int(fg_mask.sum()) < 20 or int(fg_mask.sum()) / inner_area < 0.03:
         fg_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
         ax_x = max(1, int(round(rect_w * 0.35)))
         ax_y = max(1, int(round(rect_h * 0.38)))
