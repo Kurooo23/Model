@@ -563,7 +563,7 @@ async function saveEditedBoxPosition() {
         })
       } else {
         const alreadyDeleted = sessionOverrides.value.some(
-          (ov) => ov.action === 'delete' && computeBoxIou(item.bbox, ov.bbox) >= 0.45,
+          (ov) => ov.action === 'delete' && computeBoxIou(item.bbox, ov.bbox) >= 0.85,
         )
         if (!alreadyDeleted) {
           await addSupabaseDetectionOverride({
@@ -679,9 +679,10 @@ async function applyBoxOverride(item, action) {
   const sess = activeVisualSession.value
   if (!sess || !item?.bbox || isSavingOverride.value) return
 
-  // Cegah duplikat koreksi identik pada kotak yang sama
+  // Cegah duplikat koreksi identik pada kotak yang sama (hanya jika hampir persis identik IoU >= 0.85
+  // agar kotak tetangga yang agak bertumpuk tetap bisa dihapus dan tetap tercapai ambang backend IoU >= 0.50)
   const existingSame = sessionOverrides.value.find(
-    (ov) => ov.action === action && computeBoxIou(item.bbox, ov.bbox) >= 0.4,
+    (ov) => ov.action === action && computeBoxIou(item.bbox, ov.bbox) >= 0.85,
   )
   if (existingSame) {
     selectedBox.value = null
@@ -2022,7 +2023,7 @@ onBeforeUnmount(() => {
               <span class="mono">{{ formatOverrideAction(ov.action) }}</span>
               <span class="manual-chip__meta">
                 {{
-                  ov.action === 'delete' && !overlayBoxes.some((b) => computeBoxIou(b.bbox, ov.bbox) >= 0.4)
+                  ov.action === 'delete' && !overlayBoxes.some((b) => computeBoxIou(b.bbox, ov.bbox) >= 0.5)
                     ? '✓ Sudah dihapus'
                     : ov.note || 'Tersimpan'
                 }}
