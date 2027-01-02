@@ -87,6 +87,7 @@ class RawDetection:
     variety: str | None = None
     source: str = "auto"
     manual_id: str | None = None
+    pinned_track_id: str | None = None
 
     def to_dict(self) -> dict:
         out = {
@@ -109,6 +110,8 @@ class RawDetection:
             out["variety"] = self.variety
         if self.manual_id is not None:
             out["manualId"] = self.manual_id
+        if self.pinned_track_id is not None:
+            out["pinnedTrackId"] = self.pinned_track_id
         return out
 
     @classmethod
@@ -120,6 +123,7 @@ class RawDetection:
         raw_pot = data.get("potId")
         raw_var = data.get("variety")
         raw_mid = data.get("manualId")
+        raw_pin = data.get("pinnedTrackId")
         return cls(
             class_id=int(data["classId"]),
             class_name=str(data["className"]),
@@ -135,6 +139,7 @@ class RawDetection:
             variety=str(raw_var) if raw_var is not None else None,
             source=str(data.get("source") or "auto"),
             manual_id=str(raw_mid) if raw_mid is not None else None,
+            pinned_track_id=str(raw_pin) if raw_pin is not None else None,
         )
 
 
@@ -529,33 +534,58 @@ def build_spatiotemporal_report(
                         break
 
         open_indices = [idx for idx, tr in enumerate(active_tracks) if not tr.closed]
-        n_open = len(open_indices)
         n_dets = len(session.detections)
         matched_dets = [False] * n_dets
+        matched_track_indices: set[int] = set()
 
-        if n_open > 0 and n_dets > 0:
-            # Matriks biaya [n_open x (n_dets + n_open)] dengan kolom dummy untuk track yang tidak cocok.
+        # 1) Kunci ID eksplisit (hasil fitur Edit Posisi / Ukuran di web):
+        #    Meskipun kotak digeser melebihi batas max_centroid_distance (mis. > 0.045),
+        #    deteksi yang membawa pinned_track_id tetap menyambung ke track ID aslinya.
+        open_by_tid = {
+            f"CHILI-{active_tracks[idx].id:03d}": idx for idx in open_indices
+        }
+        for det_idx, det in enumerate(session.detections):
+            pin = (det.pinned_track_id or "").strip().upper()
+            if not pin:
+                continue
+            target_idx = open_by_tid.get(pin)
+            if target_idx is None or target_idx in matched_track_indices:
+                continue
+            matched_track_indices.add(target_idx)
+            matched_dets[det_idx] = True
+            active_tracks[target_idx].last_bbox = det.bbox
+            active_tracks[target_idx].observations.append(_to_observation(session, det))
+
+        rem_open = [idx for idx in open_indices if idx not in matched_track_indices]
+        rem_dets = [idx for idx in range(n_dets) if not matched_dets[idx]]
+        n_open = len(rem_open)
+        n_rem_dets = len(rem_dets)
+
+        if n_open > 0 and n_rem_dets > 0:
+            # 2) Matriks biaya [n_open x (n_rem_dets + n_open)] dengan kolom dummy untuk track yang tidak cocok.
             # Biaya pasangan valid = dist^2 (dengan tie-breaker IoU sangat kecil) agar pergeseran pot
             # secara translasi tidak pernah menukar ID dua buah cabai yang berdekatan.
             valid_pairs: set[tuple[int, int]] = set()
             cost_matrix: list[list[float]] = []
-            for r, track_idx in enumerate(open_indices):
+            for r, track_idx in enumerate(rem_open):
                 track = active_tracks[track_idx]
-                row = [forbidden_cost] * (n_dets + n_open)
-                for det_idx, det in enumerate(session.detections):
+                row = [forbidden_cost] * (n_rem_dets + n_open)
+                for c, det_idx in enumerate(rem_dets):
+                    det = session.detections[det_idx]
                     iou = track.last_bbox.iou(det.bbox)
                     dist = track.last_bbox.centroid_distance(det.bbox)
                     if iou >= config.iou_match_threshold or dist <= config.max_centroid_distance:
-                        valid_pairs.add((r, det_idx))
-                        row[det_idx] = (dist * dist) - (1e-5 * iou)
-                row[n_dets + r] = unmatched_cost
+                        valid_pairs.add((r, c))
+                        row[c] = (dist * dist) - (1e-5 * iou)
+                row[n_rem_dets + r] = unmatched_cost
                 cost_matrix.append(row)
 
             for r, col in _solve_linear_sum_assignment(cost_matrix):
-                if col < n_dets and (r, col) in valid_pairs:
-                    track_idx = open_indices[r]
-                    det = session.detections[col]
-                    matched_dets[col] = True
+                if col < n_rem_dets and (r, col) in valid_pairs:
+                    track_idx = rem_open[r]
+                    det_idx = rem_dets[col]
+                    det = session.detections[det_idx]
+                    matched_dets[det_idx] = True
                     active_tracks[track_idx].last_bbox = det.bbox
                     active_tracks[track_idx].observations.append(_to_observation(session, det))
 

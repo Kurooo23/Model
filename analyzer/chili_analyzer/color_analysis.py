@@ -591,6 +591,7 @@ def enrich_detections_with_grabcut(
             variety=color.variety,
             source=det.source,
             manual_id=det.manual_id,
+            pinned_track_id=det.pinned_track_id,
         )
         if detail_cache is not None:
             detail_cache[id(new_det)] = detail
@@ -693,6 +694,7 @@ def apply_detection_overrides(
                     variety=det.variety,
                     source=det.source,
                     manual_id=det.manual_id,
+                    pinned_track_id=det.pinned_track_id,
                 )
             )
             continue
@@ -714,6 +716,7 @@ def apply_detection_overrides(
                     variety=det.variety,
                     source=det.source,
                     manual_id=det.manual_id,
+                    pinned_track_id=det.pinned_track_id,
                 )
             )
             continue

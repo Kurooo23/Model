@@ -980,6 +980,54 @@ def test_hungarian_matching_prevents_id_swaps_when_pot_shifts_slightly():
     assert t_right.observations[1].bbox == b_right_2
 
 
+def test_pinned_track_id_preserves_id_even_on_large_edit_move():
+    """Saat pengguna menggeser kotak jauh (> 0.045) lewat tombol Edit Posisi / Ukuran
+    (mis. CHILI-025 digeser 0.065), pinned_track_id memastikan track tetap menyatu sebagai CHILI-001."""
+    cfg = AnalyzerConfig()
+    old_box = BoundingBox(0.749, 0.677, 0.797, 0.768)
+    moved_far_box = BoundingBox(0.776, 0.740, 0.826, 0.824)  # dist = 0.065 > 0.045
+
+    rep = build_spatiotemporal_report(
+        sessions=[
+            SessionDetections(
+                date="2027-01-02",
+                session_time="13:07",
+                timestamp_epoch_sec=1798866420,
+                image_path="s1.jpg",
+                detections=[
+                    RawDetection(0, "Mentah", -20.8, 1.0, old_box, source="manual", manual_id="m1")
+                ],
+            ),
+            SessionDetections(
+                date="2027-01-02",
+                session_time="17:19",
+                timestamp_epoch_sec=1798881540,
+                image_path="s2.jpg",
+                detections=[
+                    RawDetection(
+                        0,
+                        "Mentah",
+                        -35.8,
+                        1.0,
+                        moved_far_box,
+                        source="manual",
+                        manual_id="m2",
+                        pinned_track_id="CHILI-001",
+                    )
+                ],
+            ),
+        ],
+        target_date="2027-01-02",
+        config=cfg,
+        generated_at_epoch_sec=1798881600,
+    )
+
+    assert rep.total_tracks == 1
+    assert rep.tracks[0].track_id == "CHILI-001"
+    assert rep.tracks[0].observation_count == 2
+    assert rep.tracks[0].observations[1].bbox == moved_far_box
+
+
 def test_grabcut_collapse_fallback_keeps_thin_green_chili_on_green_leaf_as_mentah():
     cfg = AnalyzerConfig()
     # Cabai hijau tipis di tengah latar daun hijau + sedikit ujung kecokelatan di atas (skenario CHILI-007)

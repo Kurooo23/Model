@@ -323,6 +323,20 @@ def _load_manual_boxes_supabase(client, target_date: str) -> list[dict]:
         return []
 
 
+def _parse_pinned_track_id(note: object) -> str | None:
+    """Membaca target Track ID (mis. 'CHILI-025') dari catatan edit/reposisi kotak di web."""
+    text = str(note or "").strip()
+    if not text:
+        return None
+    low = text.lower()
+    if "(reposition)" not in low and "(edited)" not in low:
+        return None
+    import re
+
+    m = re.search(r"\b(CHILI-\d{3,})\b", text.upper())
+    return m.group(1) if m else None
+
+
 def _manual_rows_to_raw(rows: list[dict]) -> list[RawDetection]:
     dets: list[RawDetection] = []
     for row in rows:
@@ -342,6 +356,7 @@ def _manual_rows_to_raw(rows: list[dict]) -> list[RawDetection]:
                     bbox=BoundingBox(x1=x1, y1=y1, x2=x2, y2=y2),
                     source="manual",
                     manual_id=str(row["id"]),
+                    pinned_track_id=_parse_pinned_track_id(row.get("note")),
                 )
             )
         except (KeyError, TypeError, ValueError):
@@ -379,11 +394,15 @@ def _extract_closed_override_events(
     di dekat kotak yang dihapus (IoU >= 0.15 atau jarak centroid <= 0.035), itu diperlakukan
     sebagai reposisi/perbaikan posisi kotak (bukan buah dipetik), sehingga ID track lama tetap menyambung."""
     manual_by_session: dict[tuple[str, str], list[BoundingBox]] = {}
+    pinned_by_session: dict[tuple[str, str], set[str]] = {}
     for mrow in all_manual_rows or []:
         m_date = str(mrow.get("capture_date") or "")
         m_time = str(mrow.get("session_time") or "")
         if not m_date:
             continue
+        pin = _parse_pinned_track_id(mrow.get("note"))
+        if pin:
+            pinned_by_session.setdefault((m_date, m_time), set()).add(pin)
         try:
             mb = BoundingBox(
                 x1=float(mrow["bbox_x1"]),
@@ -412,6 +431,14 @@ def _extract_closed_override_events(
             )
         except (KeyError, TypeError, ValueError):
             continue
+        # Jika ini delete hasil "Edit Posisi / Ukuran" (reposition), JANGAN tutup track-nya meskipun
+        # kotak baru digeser jauh (> 0.045), selama manual_rows diberikan (mode evaluasi close_events).
+        if all_manual_rows is not None:
+            ov_pin = _parse_pinned_track_id(row.get("note"))
+            if ov_pin and ov_pin in pinned_by_session.get((r_date, r_time), set()):
+                continue
+            if "(reposition)" in str(row.get("note") or "").lower():
+                continue
         same_session_manuals = manual_by_session.get((r_date, r_time), [])
         is_reposition = any(
             bbox.iou(mb) >= 0.15 or bbox.centroid_distance(mb) <= 0.045
