@@ -426,6 +426,7 @@ def render_grabcut_overlay(
     output_path: Path,
     debug_dir: Path | None = None,
     precomputed_details: dict[int, GrabCutSegmentDetail] | None = None,
+    track_ids: list[str] | None = None,
 ) -> Path:
     """Merender foto full-frame dengan kontur hasil GrabCut + label kematangan tiap buah."""
     cv2 = _import_cv2()
@@ -488,10 +489,15 @@ def render_grabcut_overlay(
         )
         cv2.drawContours(roi_slice, contours, -1, stage_color, 2)
 
-        # Label singkat di atas kotak buah
+        # Label singkat di atas kotak buah (gunakan nomor Track ID terkunci bila tersedia)
         bx1 = max(0, min(img_w - 1, int(round(det.bbox.x1 * img_w))))
         by1 = max(0, min(img_h - 1, int(round(det.bbox.y1 * img_h))))
-        tag = f"#{idx}[M]" if det.source == "manual" else f"#{idx}"
+        tid = track_ids[idx - 1] if (track_ids is not None and idx - 1 < len(track_ids)) else None
+        if tid:
+            short_num = tid.replace("CHILI-", "").lstrip("0") or "0"
+            tag = f"#{short_num}[M]" if det.source == "manual" else f"#{short_num}"
+        else:
+            tag = f"#{idx}[M]" if det.source == "manual" else f"#{idx}"
         label = (
             f"{tag} Anomali"
             if eff_anomaly

@@ -434,12 +434,15 @@ def _load_existing_report_sessions(
     client,
     target_date: str,
 ) -> dict[tuple[str, str], SessionDetections]:
+    """Memuat sesi historis terbaru dari daily_reports (<= target_date) agar metadata
+    potId, variety, source, manualId, dan segmentedImageUrl terjaga lintas hari."""
     sessions_map: dict[tuple[str, str], SessionDetections] = {}
     try:
         rep_resp = (
             client.table("daily_reports")
-            .select("report_json")
-            .eq("target_date", target_date)
+            .select("target_date, report_json")
+            .lte("target_date", target_date)
+            .order("target_date", desc=True)
             .limit(1)
             .execute()
         )
@@ -451,6 +454,39 @@ def _load_existing_report_sessions(
     except Exception:
         pass
     return sessions_map
+
+
+def _match_track_ids_for_session(
+    report,
+    session_date: str,
+    session_time: str,
+    detections: list[RawDetection],
+) -> list[str]:
+    """Memetakan setiap RawDetection pada sesi tertentu ke Track ID terkunci (CHILI-xxx) dari report."""
+    session_obs: list[tuple[str, BoundingBox]] = []
+    for track in report.tracks:
+        for obs in track.observations:
+            if obs.date == session_date and obs.session_time == session_time:
+                session_obs.append((track.track_id, obs.bbox))
+
+    mapped: list[str] = []
+    used: set[int] = set()
+    for idx, det in enumerate(detections, start=1):
+        best_i = -1
+        best_iou = -1.0
+        for oi, (_, obbox) in enumerate(session_obs):
+            if oi in used:
+                continue
+            iou = det.bbox.iou(obbox)
+            if iou > best_iou:
+                best_iou = iou
+                best_i = oi
+        if best_i >= 0 and best_iou >= 0.50:
+            used.add(best_i)
+            mapped.append(session_obs[best_i][0])
+        else:
+            mapped.append(f"CHILI-{idx:03d}")
+    return mapped
 
 
 def _load_historical_sessions(
@@ -713,6 +749,36 @@ def run_cloud_pipeline(
         storage_path = f"{resolved_date}/{photo_stamp}_foto.jpg"
         image_url = _upload_capture_image(client, frame_path, storage_path)
 
+        existing_report_sessions = _load_existing_report_sessions(client, resolved_date)
+        historical = _load_historical_sessions(client, resolved_date)
+        filtered_history = []
+        for s in historical:
+            if s.date == resolved_date and s.session_time == resolved_session_time:
+                continue
+            preserved = existing_report_sessions.get((s.date, s.session_time))
+            filtered_history.append(preserved if preserved is not None else s)
+
+        current_session = SessionDetections(
+            date=resolved_date,
+            session_time=resolved_session_time,
+            timestamp_epoch_sec=epoch_sec,
+            image_path=image_url,
+            detections=detections,
+            segmented_image_url=None,
+        )
+        all_sessions = [*filtered_history, current_session]
+
+        report = build_spatiotemporal_report(
+            sessions=all_sessions,
+            target_date=resolved_date,
+            config=config,
+            generated_at_epoch_sec=epoch_sec,
+        )
+
+        # Render overlay GrabCut memakai nomor Track ID terkunci (CHILI-001 -> #1, dst.)
+        locked_tids = _match_track_ids_for_session(
+            report, resolved_date, resolved_session_time, detections
+        )
         segmented_local = Path(tmp_dir) / f"{photo_stamp}_segmented.jpg"
         render_grabcut_overlay(
             image_path=frame_path,
@@ -720,11 +786,13 @@ def run_cloud_pipeline(
             config=config,
             output_path=segmented_local,
             debug_dir=debug_dir,
+            track_ids=locked_tids,
         )
         segmented_storage_path = f"{resolved_date}/{photo_stamp}_segmented.jpg"
         segmented_image_url = _upload_capture_image(
             client, segmented_local, segmented_storage_path
         )
+        current_session.segmented_image_url = segmented_image_url
 
     session_upsert = (
         client.table("capture_sessions")
@@ -758,31 +826,6 @@ def run_cloud_pipeline(
             .execute()
         )
         session_id = lookup.data[0]["id"]
-
-    existing_report_sessions = _load_existing_report_sessions(client, resolved_date)
-    historical = _load_historical_sessions(client, resolved_date)
-    filtered_history = []
-    for s in historical:
-        if s.date == resolved_date and s.session_time == resolved_session_time:
-            continue
-        preserved = existing_report_sessions.get((s.date, s.session_time))
-        filtered_history.append(preserved if preserved is not None else s)
-    current_session = SessionDetections(
-        date=resolved_date,
-        session_time=resolved_session_time,
-        timestamp_epoch_sec=epoch_sec,
-        image_path=image_url,
-        detections=detections,
-        segmented_image_url=segmented_image_url,
-    )
-    all_sessions = [*filtered_history, current_session]
-
-    report = build_spatiotemporal_report(
-        sessions=all_sessions,
-        target_date=resolved_date,
-        config=config,
-        generated_at_epoch_sec=epoch_sec,
-    )
 
     # Simpan observasi buah cabai pada sesi saat ini (ganti jika sesi yang sama dijalankan ulang)
     client.table("chili_observations").delete().eq("session_id", session_id).execute()
@@ -957,6 +1000,7 @@ def sync_manual_boxes_supabase(
 
     all_sessions: list[SessionDetections] = []
     updated_session_ids: dict[tuple[str, str], str] = {}
+    pending_overlays: list[tuple[SessionDetections, Path, list[RawDetection], AnalyzerConfig, dict[int, object], str, str]] = []
     manual_count_total = 0
 
     with tempfile.TemporaryDirectory(prefix="chili_manual_sync_") as tmp_dir:
@@ -997,11 +1041,12 @@ def sync_manual_boxes_supabase(
             manual_raw = _select_manual_raw_for_session(manual_rows, s_date, s_time, auto_dets)
             manual_enriched: list[RawDetection] = []
             need_rerender = s_date == resolved_date and bool(row.get("image_url"))
+            local_img: Path | None = None
+            grabcut_cache: dict[int, object] = {}
 
             if need_rerender:
                 local_img = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}.jpg"
                 _download_image(str(row["image_url"]), local_img)
-                grabcut_cache: dict[int, object] = {}
                 auto_recomputed = (
                     enrich_detections_with_grabcut(
                         local_img, auto_dets, session_cfg, detail_cache=grabcut_cache
@@ -1026,17 +1071,6 @@ def sync_manual_boxes_supabase(
                     session_cfg,
                     protected_manual_ids=own_manual_ids,
                 )
-
-                seg_local = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}_segmented.jpg"
-                render_grabcut_overlay(
-                    image_path=local_img,
-                    detections=merged_dets,
-                    config=session_cfg,
-                    output_path=seg_local,
-                    precomputed_details=grabcut_cache,
-                )
-                seg_storage = f"{s_date}/{s_time.replace(':', '')}_manual_segmented.jpg"
-                seg_url = _upload_capture_image(client, seg_local, seg_storage)
                 client.table("capture_sessions").update(
                     {"total_detections": len(merged_dets)}
                 ).eq("id", row["id"]).execute()
@@ -1044,23 +1078,41 @@ def sync_manual_boxes_supabase(
                 merged_dets = prev_sess.detections if prev_sess else auto_dets
 
             manual_count_total += len(manual_enriched)
-            all_sessions.append(
-                SessionDetections(
-                    date=s_date,
-                    session_time=s_time,
-                    timestamp_epoch_sec=s_epoch,
-                    image_path=str(row["image_url"]),
-                    detections=merged_dets,
-                    segmented_image_url=seg_url,
-                )
+            sess_obj = SessionDetections(
+                date=s_date,
+                session_time=s_time,
+                timestamp_epoch_sec=s_epoch,
+                image_path=str(row["image_url"]),
+                detections=merged_dets,
+                segmented_image_url=seg_url,
             )
+            all_sessions.append(sess_obj)
+            if need_rerender and local_img is not None:
+                pending_overlays.append(
+                    (sess_obj, local_img, merged_dets, session_cfg, grabcut_cache, s_date, s_time)
+                )
 
-    report = build_spatiotemporal_report(
-        sessions=all_sessions,
-        target_date=resolved_date,
-        config=config,
-        generated_at_epoch_sec=epoch_sec,
-    )
+        report = build_spatiotemporal_report(
+            sessions=all_sessions,
+            target_date=resolved_date,
+            config=config,
+            generated_at_epoch_sec=epoch_sec,
+        )
+
+        # Render & upload overlay GrabCut memakai nomor Track ID terkunci (CHILI-001 -> #1, dst.)
+        for sess_obj, local_img, merged_dets, session_cfg, grabcut_cache, s_date, s_time in pending_overlays:
+            locked_tids = _match_track_ids_for_session(report, s_date, s_time, merged_dets)
+            seg_local = Path(tmp_dir) / f"{s_date}_{s_time.replace(':', '')}_segmented.jpg"
+            render_grabcut_overlay(
+                image_path=local_img,
+                detections=merged_dets,
+                config=session_cfg,
+                output_path=seg_local,
+                precomputed_details=grabcut_cache,
+                track_ids=locked_tids,
+            )
+            seg_storage = f"{s_date}/{s_time.replace(':', '')}_manual_segmented.jpg"
+            sess_obj.segmented_image_url = _upload_capture_image(client, seg_local, seg_storage)
 
     for key, sid in updated_session_ids.items():
         if key[0] != resolved_date:
