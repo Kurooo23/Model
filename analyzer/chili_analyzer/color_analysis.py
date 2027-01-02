@@ -141,8 +141,8 @@ def segment_chili_grabcut_adaptive(
     a_ch = lab[:, :, 1] - 128.0
     b_ch = lab[:, :, 2] - 128.0
 
-    srx = max(2, int(round(rect_w * 0.20)))
-    sry = max(2, int(round(rect_h * 0.20)))
+    srx = max(2, int(round(rect_w * 0.18)))
+    sry = max(2, int(round(rect_h * 0.18)))
     c_y1, c_y2 = max(rect_y, my - sry), min(rect_y + rect_h, my + sry + 1)
     c_x1, c_x2 = max(rect_x, mx - srx), min(rect_x + rect_w, mx + srx + 1)
     core_l = l_ch[c_y1:c_y2, c_x1:c_x2]
@@ -156,22 +156,25 @@ def segment_chili_grabcut_adaptive(
     med_a = float(np.median(core_a[valid_core]))
     med_b = float(np.median(core_b[valid_core]))
 
-    d_core = np.sqrt(((l_ch - med_l) * 0.35) ** 2 + (a_ch - med_a) ** 2 + (b_ch - med_b) ** 2)
+    # Jarak warna CIE L*a*b* berbobot: L*0.60 memisahkan beton/daun terang, a*1.4 memisahkan kayu cokelat/tembok pink
+    d_core = np.sqrt(
+        ((l_ch - med_l) * 0.60) ** 2 + ((a_ch - med_a) * 1.4) ** 2 + (b_ch - med_b) ** 2
+    )
 
     in_box = np.zeros((crop_h, crop_w), dtype=bool)
     in_box[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = True
-    out_box = ~in_box
 
-    bg_l = float(np.median(l_ch[out_box]))
-    bg_a = float(np.median(a_ch[out_box]))
-    bg_b = float(np.median(b_ch[out_box]))
-    d_bg = np.sqrt(((l_ch - bg_l) * 0.35) ** 2 + (a_ch - bg_a) ** 2 + (b_ch - bg_b) ** 2)
-
+    # Default isi bbox = GC_PR_BGD (anti-bocor ke kayu/beton/tembok), hanya piksel sewarna cabai -> GC_PR_FGD
     gc_mask = np.full((crop_h, crop_w), cv2.GC_BGD, dtype=np.uint8)
-    gc_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = cv2.GC_PR_FGD
+    gc_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = cv2.GC_PR_BGD
+    gc_mask[in_box & (d_core < 13.0)] = cv2.GC_PR_FGD
 
-    wall_like = in_box & (d_bg < 8.5) & (d_core > 14.0)
-    gc_mask[wall_like] = cv2.GC_PR_BGD
+    # Tolak warna berlawanan sumbu a*: cabai hijau (med_a <= -2) menolak kayu/tembok (a* > 0);
+    # cabai merah (med_a >= 8) menolak daun hijau (a* < -2)
+    if med_a <= -2.0:
+        gc_mask[in_box & (a_ch > 0.0)] = cv2.GC_BGD
+    elif med_a >= 8.0:
+        gc_mask[in_box & (a_ch < -2.0)] = cv2.GC_BGD
 
     kernel = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE, (max(3, morph_kernel_size), max(3, morph_kernel_size))
@@ -187,7 +190,7 @@ def segment_chili_grabcut_adaptive(
     cv2.ellipse(
         chili_like,
         (anchor_x, anchor_y),
-        (max(1, int(round(rect_w * 0.07))), max(1, int(round(rect_h * 0.09)))),
+        (max(1, int(round(rect_w * 0.06))), max(1, int(round(rect_h * 0.08)))),
         0,
         0,
         360,
@@ -201,8 +204,8 @@ def segment_chili_grabcut_adaptive(
         fg_seed = cc_lbl == c_lbl
         if int(fg_seed.sum()) > 40:
             fg_seed = cv2.erode(fg_seed.astype(np.uint8), kernel, iterations=1) > 0
-        if int(fg_seed.sum()) > inner_area * 0.32:
-            thr = float(np.percentile(d_core[fg_seed], 52))
+        if int(fg_seed.sum()) > inner_area * 0.28:
+            thr = float(np.percentile(d_core[fg_seed], 50))
             fg_seed = fg_seed & (d_core <= thr)
             if int(fg_seed.sum()) > 30:
                 fg_seed = cv2.erode(fg_seed.astype(np.uint8), kernel, iterations=1) > 0
@@ -217,7 +220,7 @@ def segment_chili_grabcut_adaptive(
         cv2.ellipse(
             gc_mask,
             (anchor_x, anchor_y),
-            (max(1, int(round(rect_w * 0.07))), max(1, int(round(rect_h * 0.09)))),
+            (max(1, int(round(rect_w * 0.06))), max(1, int(round(rect_h * 0.08)))),
             0,
             0,
             360,
