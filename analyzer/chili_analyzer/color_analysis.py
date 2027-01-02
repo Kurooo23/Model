@@ -351,6 +351,17 @@ def segment_chili_grabcut_detailed(
 
     inner_area = max(1, rect_w * rect_h)
     if int(fg_mask.sum()) / inner_area < 0.15:
+        aspect = rect_w / max(1.0, float(rect_h))
+        if aspect >= 0.42:
+            # Pada kotak lebar/diagonal (aspect >= 0.42), elips tegak akan membulat besar dan
+            # meluber keluar kulit buah (terkena tembok/daun). Gunakan GrabCut adaptif warna LAB.
+            return segment_chili_grabcut_adaptive(
+                image_bgr=image_bgr,
+                bbox=bbox,
+                margin_ratio=max(0.30, margin_ratio),
+                iter_count=iter_count,
+                morph_kernel_size=morph_kernel_size,
+            )
         fg_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
         cx_in = rect_x + rect_w // 2
         cy_in = rect_y + rect_h // 2

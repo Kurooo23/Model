@@ -116,8 +116,8 @@ class AnalyzerConfig:
     morph_kernel_size: int = 3
     unripe_threshold_index: float = 0.0
     harvest_target_index: float = 40.0
-    anomaly_l_threshold: float = 18.0
-    anomaly_chroma_threshold: float = 8.0
+    anomaly_l_threshold: float = 12.0
+    anomaly_chroma_threshold: float = 6.0
     anomaly_dark_ratio_threshold: float = 0.45
     pot_zones: list[PotZone] = field(default_factory=_default_pot_zones)
     classes: list[ClassSpec] = field(default_factory=_default_classes)
@@ -166,8 +166,8 @@ class AnalyzerConfig:
             morph_kernel_size=int(data.get("morphKernelSize", 3)),
             unripe_threshold_index=float(data.get("unripeThresholdIndex", 0.0)),
             harvest_target_index=float(data.get("harvestTargetIndex", 40.0)),
-            anomaly_l_threshold=float(data.get("anomalyLThreshold", 18.0)),
-            anomaly_chroma_threshold=float(data.get("anomalyChromaThreshold", 8.0)),
+            anomaly_l_threshold=float(data.get("anomalyLThreshold", 12.0)),
+            anomaly_chroma_threshold=float(data.get("anomalyChromaThreshold", 6.0)),
             anomaly_dark_ratio_threshold=float(
                 data.get("anomalyDarkRatioThreshold", 0.45)
             ),
