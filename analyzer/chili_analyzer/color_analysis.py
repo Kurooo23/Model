@@ -162,8 +162,19 @@ def segment_chili_grabcut_detailed(
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
 
-    if int(fg_mask.sum()) == 0:
-        fg_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = 1
+    inner_area = max(1, rect_w * rect_h)
+    if int(fg_mask.sum()) / inner_area < 0.15:
+        # GrabCut kolaps (mis. cabai hijau tipis dikelilingi daun hijau pada margin sehingga
+        # piksel buah ikut terbuang sebagai background dan hanya tersisa beberapa piksel tepi/tangkai).
+        # Fallback ke masker inti elips di pusat bounding box agar tetap mengambil piksel kulit buah murni.
+        fg_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+        cx_in = rect_x + rect_w // 2
+        cy_in = rect_y + rect_h // 2
+        ax_x = max(1, int(round(rect_w * 0.35)))
+        ax_y = max(1, int(round(rect_h * 0.38)))
+        cv2.ellipse(fg_mask, (cx_in, cy_in), (ax_x, ax_y), 0, 0, 360, 1, -1)
+        if int(fg_mask.sum()) == 0:
+            fg_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = 1
 
     return GrabCutSegmentDetail(
         crop_bgr=crop,

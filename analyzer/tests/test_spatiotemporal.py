@@ -795,3 +795,17 @@ def test_delete_overrides_carry_forward_to_suppress_false_positives_in_later_ses
     assert _wita_slot_name("13:13") == "siang"
     assert _wita_slot_name("17:12") == "sore"
     assert _wita_slot_name("20:52") is None
+
+
+def test_grabcut_collapse_fallback_keeps_thin_green_chili_on_green_leaf_as_mentah():
+    cfg = AnalyzerConfig()
+    # Cabai hijau tipis di tengah latar daun hijau + sedikit ujung kecokelatan di atas (skenario CHILI-007)
+    img = np.full((200, 200, 3), (38, 128, 42), dtype=np.uint8)
+    cv2.rectangle(img, (92, 60), (108, 140), (32, 118, 36), -1)
+    cv2.rectangle(img, (96, 60), (104, 68), (110, 95, 115), -1)
+
+    res = analyze_chili_color(img, BoundingBox(0.46, 0.30, 0.54, 0.70), cfg)
+    assert res.foreground_pixels >= 100
+    assert res.is_anomaly is False
+    assert res.stage == "Mentah"
+    assert res.maturity_index < 0.0
