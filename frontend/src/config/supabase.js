@@ -9,12 +9,26 @@ export const supabase = isSupabaseEnabled
   ? createClient(supabaseUrl, supabaseAnonKey)
   : null
 
+export function matchesSessionFilter(timeStr, sessionFilter) {
+  if (!sessionFilter || sessionFilter === 'all') return true
+  const rawTime = String(timeStr || '').trim()
+  const rawFilter = String(sessionFilter).trim()
+  if (!rawTime) return false
+  if (rawTime === rawFilter) return true
+
+  const hour = Number.parseInt(rawTime.slice(0, 2), 10)
+  if (!Number.isFinite(hour)) return false
+
+  if (rawFilter === '08:00') return hour >= 7 && hour <= 10
+  if (rawFilter === '13:00') return hour >= 11 && hour <= 14
+  if (rawFilter === '17:00') return hour >= 15 && hour <= 18
+  return false
+}
+
 function filterReportBySession(report, session) {
   if (!report || !session || session === 'all') return report
 
-  const isExactTime = /^\d{2}:\d{2}$/.test(session)
-  const matchesTime = (timeStr) =>
-    isExactTime ? timeStr === session : String(timeStr || '').startsWith(session.slice(0, 2))
+  const matchesTime = (timeStr) => matchesSessionFilter(timeStr, session)
 
   const matchingSessions = (report.sessions || []).filter(
     (s) => s.date !== report.targetDate || matchesTime(s.sessionTime),
@@ -25,10 +39,40 @@ function filterReportBySession(report, session) {
     ),
   )
 
+  const stageStats = new Map()
+  let totalDetectionsOnTargetDate = 0
+  for (const track of matchingTracks) {
+    const matchedObs = (track.observations || []).filter(
+      (obs) => obs.date === report.targetDate && matchesTime(obs.sessionTime),
+    )
+    if (!matchedObs.length) continue
+    const latest = matchedObs[matchedObs.length - 1]
+    const stageName = latest.stage || track.currentStage || 'Mentah'
+    const entry = stageStats.get(stageName) || { count: 0, confSum: 0 }
+    entry.count += 1
+    entry.confSum += Number(latest.confidence ?? 0)
+    stageStats.set(stageName, entry)
+    totalDetectionsOnTargetDate += 1
+  }
+
+  const classSummary = Array.isArray(report.classSummary)
+    ? report.classSummary.map((row) => {
+        const entry = stageStats.get(row.stageClass)
+        return {
+          ...row,
+          objectCount: entry ? entry.count : 0,
+          avgConfidence: entry && entry.count > 0 ? entry.confSum / entry.count : 0,
+        }
+      })
+    : report.classSummary
+
   return {
     ...report,
     tracks: matchingTracks,
     sessions: matchingSessions,
+    classSummary,
+    totalDetectionsOnTargetDate,
+    totalTracks: matchingTracks.length,
   }
 }
 
@@ -202,7 +246,10 @@ export async function fetchSupabaseAnalysis({ date, session = 'all' }) {
     totalDetections: row.total_detections,
     inferenceMs: row.inference_ms,
     fps: row.fps,
-    isScheduledSlot: ['08:00', '13:00', '17:00'].includes(row.session_time),
+    isScheduledSlot:
+      matchesSessionFilter(row.session_time, '08:00') ||
+      matchesSessionFilter(row.session_time, '13:00') ||
+      matchesSessionFilter(row.session_time, '17:00'),
   }))
 
   const rawReport = reportRes.data?.report_json ?? null

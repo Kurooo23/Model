@@ -12,6 +12,7 @@ import {
   deleteSupabaseSessionPotZones,
   fetchSupabaseAnalysis,
   isSupabaseEnabled,
+  matchesSessionFilter,
   saveSupabasePotZones,
   saveSupabaseSessionPotZones,
   subscribeSupabaseAnalysis,
@@ -60,12 +61,16 @@ const activeVisualSession = computed(() => {
   const sessions = report.value?.sessions ?? []
   if (sessions.length) {
     const matchingDate = sessions.filter((s) => s.date === selectedDate.value)
-    const pool = matchingDate.length ? matchingDate : sessions
     if (selectedSession.value !== 'all') {
-      const exact = pool.filter((s) => s.sessionTime === selectedSession.value)
-      if (exact.length) return exact[exact.length - 1]
+      const matched = matchingDate.filter((s) =>
+        matchesSessionFilter(s.sessionTime, selectedSession.value),
+      )
+      return matched.length ? matched[matched.length - 1] : null
     }
-    return pool[pool.length - 1]
+    if (matchingDate.length) {
+      return matchingDate[matchingDate.length - 1]
+    }
+    return null
   }
 
   // Fallback ke foto capture mentah agar pengguna tetap bisa menambah kotak manual
@@ -74,8 +79,11 @@ const activeVisualSession = computed(() => {
   if (!withPhoto.length) return null
   let chosen = withPhoto[withPhoto.length - 1]
   if (selectedSession.value !== 'all') {
-    const exact = withPhoto.filter((c) => c.sessionTime === selectedSession.value)
-    if (exact.length) chosen = exact[exact.length - 1]
+    const matched = withPhoto.filter((c) =>
+      matchesSessionFilter(c.sessionTime, selectedSession.value),
+    )
+    if (!matched.length) return null
+    chosen = matched[matched.length - 1]
   }
   return {
     date: selectedDate.value,
@@ -867,20 +875,43 @@ async function removeManualBox(manualId) {
 }
 
 const sessionOptions = computed(() => {
-  const scheduledTimes = new Set(scheduledSessionOptions.map((o) => o.value))
-  const manualTimes = []
+  const slotMatches = new Map()
+  for (const opt of scheduledSessionOptions) {
+    slotMatches.set(
+      opt.value,
+      capturedSessions.value
+        .map((item) => item.sessionTime)
+        .filter((t) => t && matchesSessionFilter(t, opt.value)),
+    )
+  }
+
+  const decoratedScheduled = scheduledSessionOptions.map((opt) => {
+    const matched = [...new Set(slotMatches.get(opt.value) || [])]
+    if (matched.length === 1 && matched[0] !== opt.value) {
+      return {
+        value: opt.value,
+        label: `${opt.label.replace(/\)$/, '')} · terekam ${matched[0]})`,
+      }
+    }
+    return opt
+  })
+
+  const extraTimes = []
   for (const item of capturedSessions.value) {
-    if (item.sessionTime && !scheduledTimes.has(item.sessionTime) && !manualTimes.includes(item.sessionTime)) {
-      manualTimes.push(item.sessionTime)
+    const t = item.sessionTime
+    if (!t || extraTimes.includes(t)) continue
+    const matchedSlot = scheduledSessionOptions.find((opt) => matchesSessionFilter(t, opt.value))
+    if (!matchedSlot || (slotMatches.get(matchedSlot.value)?.length ?? 0) > 1) {
+      extraTimes.push(t)
     }
   }
 
   return [
     { value: 'all', label: 'Semua sesi (terjadwal & manual WITA)' },
-    ...scheduledSessionOptions,
-    ...manualTimes.map((time) => ({
+    ...decoratedScheduled,
+    ...extraTimes.map((time) => ({
       value: time,
-      label: `Sesi Manual (${time} WITA)`,
+      label: `Sesi Spesifik (${time} WITA)`,
     })),
   ]
 })
@@ -1711,6 +1742,13 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+      </div>
+      <div v-else-if="report && selectedSession !== 'all'" class="state-box state-box--empty" role="status">
+        <p class="state-box__title">Belum ada foto pada sesi ini</p>
+        <p class="state-box__message">
+          Belum ada hasil capture untuk <strong>{{ selectedSessionLabel }}</strong> pada tanggal
+          <span class="mono">{{ selectedDate }}</span>.
+        </p>
       </div>
 
       <div class="schema-section">
