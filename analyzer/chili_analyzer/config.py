@@ -100,7 +100,7 @@ class AnalyzerConfig:
     confidence_threshold: float = 0.50
     eval_iou_threshold: float = 0.50
     iou_match_threshold: float = 0.25
-    max_centroid_distance: float = 0.15
+    max_centroid_distance: float = 0.045
     threads: int = 0
     # Polygon ROI ternormalisasi [[x1, y1], [x2, y2], ...]; kosong = seluruh frame
     roi_polygon: list[tuple[float, float]] = field(default_factory=list)
@@ -157,7 +157,7 @@ class AnalyzerConfig:
             confidence_threshold=float(data.get("confidenceThreshold", 0.50)),
             eval_iou_threshold=float(data.get("evalIouThreshold", 0.50)),
             iou_match_threshold=float(data.get("iouMatchThreshold", 0.25)),
-            max_centroid_distance=float(data.get("maxCentroidDistance", 0.15)),
+            max_centroid_distance=float(data.get("maxCentroidDistance", 0.045)),
             threads=int(data.get("threads", 0)),
             roi_polygon=_parse_roi_polygon(data.get("roiPolygon")),
             enable_grabcut_color=bool(data.get("enableGrabcutColor", True)),

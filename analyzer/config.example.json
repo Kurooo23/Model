@@ -7,7 +7,7 @@
   "confidenceThreshold": 0.50,
   "evalIouThreshold": 0.50,
   "iouMatchThreshold": 0.25,
-  "maxCentroidDistance": 0.15,
+  "maxCentroidDistance": 0.045,
   "threads": 0,
   "roiPolygon": [],
   "enableGrabcutColor": true,
