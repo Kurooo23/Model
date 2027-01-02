@@ -622,8 +622,10 @@ def render_grabcut_overlay(
     debug_dir: Path | None = None,
     precomputed_details: dict[int, GrabCutSegmentDetail] | None = None,
     track_ids: list[str] | None = None,
+    show_labels: bool = False,
 ) -> Path:
-    """Merender foto full-frame dengan kontur hasil GrabCut + label kematangan tiap buah."""
+    """Merender foto full-frame dengan kontur hasil GrabCut (tanpa teks label menumpuk di atas kotak
+    karena detail ID, fase, dan Im sudah ditampilkan interaktif saat hover di web)."""
     cv2 = _import_cv2()
     image_bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image_bgr is None:
@@ -684,33 +686,34 @@ def render_grabcut_overlay(
         )
         cv2.drawContours(roi_slice, contours, -1, stage_color, 2)
 
-        # Label singkat di atas kotak buah (gunakan nomor Track ID terkunci bila tersedia)
-        bx1 = max(0, min(img_w - 1, int(round(det.bbox.x1 * img_w))))
-        by1 = max(0, min(img_h - 1, int(round(det.bbox.y1 * img_h))))
-        tid = track_ids[idx - 1] if (track_ids is not None and idx - 1 < len(track_ids)) else None
-        if tid:
-            short_num = tid.replace("CHILI-", "").lstrip("0") or "0"
-            tag = f"#{short_num}[M]" if det.source == "manual" else f"#{short_num}"
-        else:
-            tag = f"#{idx}[M]" if det.source == "manual" else f"#{idx}"
-        label = (
-            f"{tag} Anomali"
-            if eff_anomaly
-            else f"{tag} {eff_stage} (Im={eff_im:.1f})"
-        )
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
-        ly1 = max(0, by1 - th - 8)
-        cv2.rectangle(overlay, (bx1, ly1), (min(img_w - 1, bx1 + tw + 8), ly1 + th + 8), (18, 18, 18), -1)
-        cv2.putText(
-            overlay,
-            label,
-            (bx1 + 4, ly1 + th + 4),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            stage_color,
-            1,
-            cv2.LINE_AA,
-        )
+        if show_labels:
+            # Label opsional di atas kotak buah (nonaktif secara default karena web sudah menyediakan hover interaktif)
+            bx1 = max(0, min(img_w - 1, int(round(det.bbox.x1 * img_w))))
+            by1 = max(0, min(img_h - 1, int(round(det.bbox.y1 * img_h))))
+            tid = track_ids[idx - 1] if (track_ids is not None and idx - 1 < len(track_ids)) else None
+            if tid:
+                short_num = tid.replace("CHILI-", "").lstrip("0") or "0"
+                tag = f"#{short_num}[M]" if det.source == "manual" else f"#{short_num}"
+            else:
+                tag = f"#{idx}[M]" if det.source == "manual" else f"#{idx}"
+            label = (
+                f"{tag} Anomali"
+                if eff_anomaly
+                else f"{tag} {eff_stage} (Im={eff_im:.1f})"
+            )
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+            ly1 = max(0, by1 - th - 8)
+            cv2.rectangle(overlay, (bx1, ly1), (min(img_w - 1, bx1 + tw + 8), ly1 + th + 8), (18, 18, 18), -1)
+            cv2.putText(
+                overlay,
+                label,
+                (bx1 + 4, ly1 + th + 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                stage_color,
+                1,
+                cv2.LINE_AA,
+            )
 
         if debug_dir is not None:
             render_grabcut_debug_panel(
