@@ -56,7 +56,8 @@ const detectionOverrides = computed(() => analysisPayload.value?.detectionOverri
 const selectedBox = ref(null)
 const highlightedTrackId = ref(null)
 let highlightTimer = null
-const editingRect = ref(null) // { x1, y1, x2, y2 } saat pengguna menggeser / mengubah ukuran kotak terpilih
+const isEditingBox = ref(false)
+const editingRect = ref(null) // { x1, y1, x2, y2 } saat pengguna mengaktifkan mode Edit Posisi / Ukuran
 const hasBoxEdit = ref(false)
 const isSavingBoxEdit = ref(false)
 let activeBoxDrag = null // { mode: 'move'|'nw'|'ne'|'sw'|'se', startPt, startRect }
@@ -427,9 +428,18 @@ function formatOverrideAction(action) {
 }
 
 function selectBoxForEdit(item) {
+  stopBoxEditDrag()
   selectedBox.value = item
   highlightedTrackId.value = item ? item.trackId : null
+  isEditingBox.value = false
   editingRect.value = item?.bbox ? { ...item.bbox } : null
+  hasBoxEdit.value = false
+}
+
+function enterBoxEditMode() {
+  if (!selectedBox.value?.bbox || isDrawingMode.value) return
+  isEditingBox.value = true
+  editingRect.value = { ...selectedBox.value.bbox }
   hasBoxEdit.value = false
 }
 
@@ -443,6 +453,8 @@ function handleBoxClick(item) {
 }
 
 function resetBoxEdit() {
+  stopBoxEditDrag()
+  isEditingBox.value = false
   if (!selectedBox.value?.bbox) {
     editingRect.value = null
     hasBoxEdit.value = false
@@ -496,7 +508,7 @@ function stopBoxEditDrag() {
 }
 
 function startBoxEditDrag(event, mode) {
-  if (isDrawingMode.value || isSavingBoxEdit.value || !selectedBox.value) return
+  if (!isEditingBox.value || isDrawingMode.value || isSavingBoxEdit.value || !selectedBox.value) return
   if (event.button !== undefined && event.button !== 0) return
   const pt = getNormalizedPointer(event)
   const baseRect = editingRect.value || selectedBox.value.bbox
@@ -1807,7 +1819,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div
-            v-if="selectedBox && editingRect && !isDrawingMode"
+            v-if="selectedBox && isEditingBox && editingRect && !isDrawingMode"
             class="visual-edit-box"
             :style="{
               left: `${editingRect.x1 * 100}%`,
@@ -1908,29 +1920,38 @@ onBeforeUnmount(() => {
               <template v-if="selectedBox.variety">({{ formatVarietyName(selectedBox.variety) }})</template>
               · <strong>{{ selectedBox.stage }}</strong>
             </span>
-            <span class="box-action-bar__hint">
-              {{ hasBoxEdit ? '· Posisi diubah — klik Simpan Posisi Baru' : '· Seret kotak / sudut di foto untuk kalibrasi posisi' }}
+            <span v-if="isEditingBox" class="box-action-bar__hint">
+              {{ hasBoxEdit ? '· Posisi diubah — klik Simpan Posisi Baru' : '· Mode edit aktif: seret kotak atau 4 titik sudutnya' }}
             </span>
           </div>
           <div class="box-action-bar__buttons">
             <button
-              v-if="hasBoxEdit"
-              type="button"
-              class="btn btn--primary box-action-bar__btn"
-              :disabled="isSavingBoxEdit"
-              @click="saveEditedBoxPosition"
-            >
-              {{ isSavingBoxEdit ? 'Menyimpan...' : '✓ Simpan Posisi Baru' }}
-            </button>
-            <button
-              v-if="hasBoxEdit"
+              v-if="!isEditingBox"
               type="button"
               class="btn btn--secondary box-action-bar__btn"
-              :disabled="isSavingBoxEdit"
-              @click="resetBoxEdit"
+              :disabled="isSavingOverride || isSavingManualBox"
+              @click="enterBoxEditMode"
             >
-              Batal Geser
+              ✎ Edit Posisi / Ukuran
             </button>
+            <template v-else>
+              <button
+                type="button"
+                class="btn btn--primary box-action-bar__btn"
+                :disabled="isSavingBoxEdit || !hasBoxEdit"
+                @click="saveEditedBoxPosition"
+              >
+                {{ isSavingBoxEdit ? 'Menyimpan...' : '✓ Simpan Posisi Baru' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn--secondary box-action-bar__btn"
+                :disabled="isSavingBoxEdit"
+                @click="resetBoxEdit"
+              >
+                Batal Edit
+              </button>
+            </template>
             <button
               v-if="selectedBox.isAnomaly"
               type="button"
