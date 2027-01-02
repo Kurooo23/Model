@@ -798,6 +798,72 @@ def test_delete_overrides_carry_forward_to_suppress_false_positives_in_later_ses
     assert _wita_slot_name("20:52") is None
 
 
+def test_closed_track_id_is_never_reused_for_new_manual_or_auto_chili():
+    """Jika buah cabai ditutup/dipetik (delete override di sesi tertentu), track lama
+    tetap tersimpan dengan ID aslinya, dan buah baru di dekatnya wajib mendapat ID baru."""
+    cfg = AnalyzerConfig()
+    old_box = BoundingBox(0.60, 0.20, 0.62, 0.26)
+    nearby_new_box = BoundingBox(0.61, 0.21, 0.63, 0.27)  # Sangat dekat (< 0.15 centroid distance)
+
+    sessions = [
+        SessionDetections(
+            date="2027-01-01",
+            session_time="08:09",
+            timestamp_epoch_sec=1798762140,
+            image_path="s1.jpg",
+            detections=[
+                RawDetection(
+                    class_id=0,
+                    class_name="Mentah",
+                    maturity_index=-10.0,
+                    confidence=0.85,
+                    bbox=old_box,
+                )
+            ],
+        ),
+        SessionDetections(
+            date="2027-01-02",
+            session_time="13:07",
+            timestamp_epoch_sec=1798866420,
+            image_path="s2.jpg",
+            detections=[],  # CHILI-001 ditutup/dipetik pada sesi ini
+        ),
+        SessionDetections(
+            date="2027-01-02",
+            session_time="17:02",
+            timestamp_epoch_sec=1798880520,
+            image_path="s3.jpg",
+            detections=[
+                RawDetection(
+                    class_id=0,
+                    class_name="Mentah",
+                    maturity_index=-18.0,
+                    confidence=1.0,
+                    bbox=nearby_new_box,
+                    source="manual",
+                    manual_id="new-m-1",
+                )
+            ],
+        ),
+    ]
+
+    report = build_spatiotemporal_report(
+        sessions=sessions,
+        target_date="2027-01-02",
+        config=cfg,
+        generated_at_epoch_sec=1798880600,
+        closed_override_events=[("2027-01-02", "13:07", old_box)],
+    )
+
+    assert report.total_tracks == 2
+    t1, t2 = report.tracks[0], report.tracks[1]
+    assert t1.track_id == "CHILI-001"
+    assert t1.observation_count == 1
+    assert t2.track_id == "CHILI-002"
+    assert t2.observation_count == 1
+    assert t2.observations[0].manual_id == "new-m-1"
+
+
 def test_grabcut_collapse_fallback_keeps_thin_green_chili_on_green_leaf_as_mentah():
     cfg = AnalyzerConfig()
     # Cabai hijau tipis di tengah latar daun hijau + sedikit ujung kecokelatan di atas (skenario CHILI-007)

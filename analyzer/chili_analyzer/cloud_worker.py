@@ -368,20 +368,51 @@ def _select_auto_delete_overrides_for_session(
     return out
 
 
+def _extract_closed_override_events(
+    all_override_rows: list[dict],
+) -> list[tuple[str, str, BoundingBox]]:
+    """Mengekstrak daftar event penutupan/penghapusan track (action='delete') beserta waktu sesinya
+    agar track yang ditutup/dipetik tidak pernah dipakai ulang ID-nya oleh cabai baru."""
+    events: list[tuple[str, str, BoundingBox]] = []
+    for row in all_override_rows:
+        if str(row.get("action") or "").strip().lower() != "delete":
+            continue
+        r_date = str(row.get("capture_date") or "")
+        r_time = str(row.get("session_time") or "")
+        if not r_date:
+            continue
+        try:
+            bbox = BoundingBox(
+                x1=float(row["bbox_x1"]),
+                y1=float(row["bbox_y1"]),
+                x2=float(row["bbox_x2"]),
+                y2=float(row["bbox_y2"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        events.append((r_date, r_time, bbox))
+    return events
+
+
 def _select_manual_raw_for_session(
     all_manual_rows: list[dict],
     session_date: str,
     session_time: str,
     auto_dets: list[RawDetection],
+    all_override_rows: list[dict] | None = None,
 ) -> list[RawDetection]:
     """Memilih kotak manual untuk suatu sesi:
     1) Kotak manual yang digambar langsung pada sesi ini, PLUS
     2) Warisan (carry-forward) kotak manual dari sesi/hari sebelumnya agar buah yang sama
        otomatis tetap terhitung & ter-track antar sesi (08:00 -> 13:00 -> 17:00)
-       selama buah tersebut belum dideteksi otomatis oleh RT-DETR (IoU < 0.30).
+       selama buah tersebut belum dideteksi otomatis oleh RT-DETR (IoU < 0.30)
+       dan belum ditutup/dihapus oleh override 'delete' yang lebih baru.
     """
     current_rows = []
     earlier_rows = []
+    close_events = _extract_closed_override_events(all_override_rows or [])
+    sess_key = (session_date, session_time)
+
     for row in all_manual_rows:
         r_date = str(row.get("capture_date") or "")
         r_time = str(row.get("session_time") or "")
@@ -389,7 +420,7 @@ def _select_manual_raw_for_session(
             continue
         if r_date == session_date and r_time == session_time:
             current_rows.append(row)
-        elif (r_date, r_time) < (session_date, session_time):
+        elif (r_date, r_time) < sess_key:
             earlier_rows.append(row)
 
     selected: list[RawDetection] = []
@@ -403,7 +434,18 @@ def _select_manual_raw_for_session(
         key=lambda r: (str(r.get("capture_date") or ""), str(r.get("session_time") or "")),
         reverse=True,
     )
-    for det in _manual_rows_to_raw(earlier_rows):
+    for row in earlier_rows:
+        r_key = (str(row.get("capture_date") or ""), str(row.get("session_time") or ""))
+        converted = _manual_rows_to_raw([row])
+        if not converted:
+            continue
+        det = converted[0]
+        # Jika kotak manual lama ini sudah ditutup/dihapus di sesi antara r_key dan sess_key, jangan wariskan lagi
+        if any(
+            r_key <= (ov_date, ov_time) <= sess_key and det.bbox.iou(ov_bbox) >= 0.50
+            for ov_date, ov_time, ov_bbox in close_events
+        ):
+            continue
         # Jika RT-DETR di sesi baru ini sudah mendeteksi buahnya sendiri, tidak perlu dobel
         if any(det.bbox.iou(a.bbox) >= 0.30 for a in auto_dets):
             continue
@@ -710,10 +752,10 @@ def run_cloud_pipeline(
             auto_detections, auto_delete_overrides, config
         )
 
-        # Gabungkan kotak manual sesi ini + warisan dari sesi sebelumnya (jika tidak overlap RT-DETR)
+        # Gabungkan kotak manual sesi ini + warisan dari sesi sebelumnya (jika tidak overlap RT-DETR & belum ditutup)
         all_manual_rows = _load_manual_boxes_supabase(client, resolved_date)
         manual_raw = _select_manual_raw_for_session(
-            all_manual_rows, resolved_date, resolved_session_time, auto_detections
+            all_manual_rows, resolved_date, resolved_session_time, auto_detections, all_override_rows
         )
         manual_enriched = (
             enrich_detections_with_grabcut(frame_path, manual_raw, config)
@@ -777,6 +819,7 @@ def run_cloud_pipeline(
             target_date=resolved_date,
             config=config,
             generated_at_epoch_sec=epoch_sec,
+            closed_override_events=_extract_closed_override_events(all_override_rows),
         )
 
         # Render overlay GrabCut memakai nomor Track ID terkunci (CHILI-001 -> #1, dst.)
@@ -1051,7 +1094,9 @@ def sync_manual_boxes_supabase(
                 override_rows, s_date, s_time
             )
             auto_dets = apply_detection_overrides(auto_dets, auto_delete_overrides, session_cfg)
-            manual_raw = _select_manual_raw_for_session(manual_rows, s_date, s_time, auto_dets)
+            manual_raw = _select_manual_raw_for_session(
+                manual_rows, s_date, s_time, auto_dets, override_rows
+            )
             manual_enriched: list[RawDetection] = []
             need_rerender = s_date == resolved_date and bool(row.get("image_url"))
             local_img: Path | None = None
@@ -1110,6 +1155,7 @@ def sync_manual_boxes_supabase(
             target_date=resolved_date,
             config=config,
             generated_at_epoch_sec=epoch_sec,
+            closed_override_events=_extract_closed_override_events(override_rows),
         )
 
         # Render & upload overlay GrabCut memakai nomor Track ID terkunci (CHILI-001 -> #1, dst.)

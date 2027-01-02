@@ -307,6 +307,7 @@ class _ActiveTrack:
     id: int
     last_bbox: BoundingBox
     observations: list[TrackObservation]
+    closed: bool = False
 
 
 def _round_2(value: float) -> float:
@@ -418,16 +419,34 @@ def build_spatiotemporal_report(
     target_date: str,
     config: AnalyzerConfig,
     generated_at_epoch_sec: int,
+    closed_override_events: list[tuple[str, str, BoundingBox]] | None = None,
 ) -> AnalysisReport:
-    """Menghitung asosiasi spasio-temporal lintas sesi serta estimasi laju kematangan (ΔIm/Δt)."""
+    """Menghitung asosiasi spasio-temporal lintas sesi serta estimasi laju kematangan (ΔIm/Δt).
+
+    Jika `closed_override_events` diberikan (dari koreksi 'delete' / buah dipetik pada sesi tertentu),
+    track yang cocok dengan kotak tersebut ditutup permanen mulai sesi itu ke depan sehingga
+    ID track lama TIDAK PERNAH dipakai ulang oleh buah cabai baru (otomatis maupun manual)."""
     ordered_sessions = sorted(sessions, key=lambda s: (s.timestamp_epoch_sec, s.session_time))
+    close_events = closed_override_events or []
 
     active_tracks: list[_ActiveTrack] = []
     next_track_num = 1
 
     for session in ordered_sessions:
+        sess_key = (session.date, session.session_time)
+        if close_events:
+            for track in active_tracks:
+                if track.closed:
+                    continue
+                for ov_date, ov_time, ov_bbox in close_events:
+                    if (ov_date, ov_time) <= sess_key and track.last_bbox.iou(ov_bbox) >= 0.45:
+                        track.closed = True
+                        break
+
         candidates: list[tuple[int, int, float]] = []
         for track_idx, track in enumerate(active_tracks):
+            if track.closed:
+                continue
             for det_idx, det in enumerate(session.detections):
                 iou = track.last_bbox.iou(det.bbox)
                 dist = track.last_bbox.centroid_distance(det.bbox)

@@ -1670,7 +1670,7 @@ onBeforeUnmount(() => {
                 :disabled="isSavingOverride"
                 @click="applyBoxOverride(selectedBox, 'delete')"
               >
-                ✕ Hapus Kotak Salah Deteksi
+                ✕ Tutup / Hapus Kotak (Dipetik / Salah Deteksi)
               </button>
             </template>
             <button
