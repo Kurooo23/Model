@@ -54,6 +54,8 @@ const capturedSessions = computed(() => analysisPayload.value?.capturedSessions 
 const manualBoxes = computed(() => analysisPayload.value?.manualBoxes ?? [])
 const detectionOverrides = computed(() => analysisPayload.value?.detectionOverrides ?? [])
 const selectedBox = ref(null)
+const highlightedTrackId = ref(null)
+let highlightTimer = null
 const isSavingOverride = ref(false)
 const isSyncingSupabase = ref(false)
 
@@ -423,6 +425,39 @@ function formatOverrideAction(action) {
 function handleBoxClick(item) {
   if (isDrawingMode.value) return
   selectedBox.value = selectedBox.value?.key === item.key ? null : item
+  highlightedTrackId.value = selectedBox.value ? selectedBox.value.trackId : null
+}
+
+function isTrackInActiveSession(trackId) {
+  return overlayBoxes.value.some((item) => item.trackId === trackId)
+}
+
+function focusTrackBox(trackId) {
+  if (!trackId) return
+  if (isDrawingMode.value) {
+    isDrawingMode.value = false
+    dragStart.value = null
+    draftRect.value = null
+  }
+  const target = overlayBoxes.value.find((item) => item.trackId === trackId)
+  if (!target) {
+    manualBoxFeedback.value = {
+      tone: 'info',
+      message: `${trackId} tidak terdeteksi pada sesi ${activeVisualSession.value?.sessionTime || '-'} WITA.`,
+    }
+    visualStageRef.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    return
+  }
+
+  selectedBox.value = target
+  hoveredTrack.value = target
+  highlightedTrackId.value = trackId
+  if (highlightTimer) clearTimeout(highlightTimer)
+  highlightTimer = setTimeout(() => {
+    highlightedTrackId.value = null
+  }, 4500)
+
+  visualStageRef.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
 async function applyBoxOverride(item, action) {
@@ -1183,6 +1218,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   systemStatus.stopPolling()
+  if (highlightTimer) {
+    clearTimeout(highlightTimer)
+    highlightTimer = null
+  }
   if (unsubscribeRealtime) {
     unsubscribeRealtime()
     unsubscribeRealtime = null
@@ -1562,6 +1601,20 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
+          <div
+            v-if="selectedBox && !isDrawingMode"
+            class="visual-spotlight-pin"
+            :class="{ 'visual-spotlight-pin--pulse': highlightedTrackId === selectedBox.trackId }"
+            :style="{
+              left: `${((selectedBox.bbox.x1 + selectedBox.bbox.x2) / 2) * 100}%`,
+              top: `${selectedBox.bbox.y1 * 100}%`,
+            }"
+            aria-hidden="true"
+          >
+            <span class="visual-spotlight-pin__badge mono">{{ selectedBox.trackId }}</span>
+            <span class="visual-spotlight-pin__arrow"></span>
+          </div>
+
           <div v-if="hoveredTrack && !isDrawingMode" class="visual-tooltip" role="status">
             <p class="visual-tooltip__id mono">
               {{ hoveredTrack.trackId }}
@@ -1785,16 +1838,52 @@ onBeforeUnmount(() => {
               </tr>
             </tbody>
             <tbody v-else-if="report && activeTab === 'spatiotemporal' && report.tracks?.length">
-              <tr v-for="track in report.tracks" :key="track.trackId">
-                <td data-label="ID Objek" class="mono">{{ track.trackId }}</td>
+              <tr
+                v-for="track in report.tracks"
+                :key="track.trackId"
+                :class="{ 'data-table__row--selected': selectedBox?.trackId === track.trackId }"
+              >
+                <td data-label="ID Objek" class="mono">
+                  <button
+                    type="button"
+                    class="track-id-link mono"
+                    :class="{ 'track-id-link--missing': !isTrackInActiveSession(track.trackId) }"
+                    :title="
+                      isTrackInActiveSession(track.trackId)
+                        ? `Sorot kotak ${track.trackId} pada foto sesi aktif`
+                        : `${track.trackId} tidak terdeteksi pada sesi aktif`
+                    "
+                    @click="focusTrackBox(track.trackId)"
+                  >
+                    {{ track.trackId }}
+                  </button>
+                </td>
                 <td data-label="Posisi Spasial">{{ track.gridZone }}</td>
                 <td data-label="Pengamatan Terakhir" class="tabular">{{ track.lastSeen }}</td>
                 <td data-label="Fase Terkini">{{ track.currentStage }}</td>
               </tr>
             </tbody>
             <tbody v-else-if="report && activeTab === 'rate' && report.tracks?.length">
-              <tr v-for="track in report.tracks" :key="track.trackId">
-                <td data-label="ID Objek" class="mono">{{ track.trackId }}</td>
+              <tr
+                v-for="track in report.tracks"
+                :key="track.trackId"
+                :class="{ 'data-table__row--selected': selectedBox?.trackId === track.trackId }"
+              >
+                <td data-label="ID Objek" class="mono">
+                  <button
+                    type="button"
+                    class="track-id-link mono"
+                    :class="{ 'track-id-link--missing': !isTrackInActiveSession(track.trackId) }"
+                    :title="
+                      isTrackInActiveSession(track.trackId)
+                        ? `Sorot kotak ${track.trackId} pada foto sesi aktif`
+                        : `${track.trackId} tidak terdeteksi pada sesi aktif`
+                    "
+                    @click="focusTrackBox(track.trackId)"
+                  >
+                    {{ track.trackId }}
+                  </button>
+                </td>
                 <td data-label="Fase Awal">{{ track.initialStage }}</td>
                 <td data-label="Fase Terbaru">{{ track.currentStage }}</td>
                 <td data-label="Laju Perubahan" class="tabular">
@@ -2507,6 +2596,87 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
   background: var(--bg-surface);
   border-bottom: none;
+}
+
+.data-table__row--selected {
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.track-id-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(14, 165, 233, 0.4);
+  background: rgba(14, 165, 233, 0.1);
+  color: #0369a1;
+  font-size: 0.875rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.1s ease;
+}
+
+.track-id-link:hover {
+  background: rgba(14, 165, 233, 0.2);
+  border-color: #0284c7;
+  transform: translateY(-1px);
+}
+
+.track-id-link--missing {
+  border-color: var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.visual-spotlight-pin {
+  position: absolute;
+  transform: translate(-50%, calc(-100% - 8px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.visual-spotlight-pin__badge {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #0284c7;
+  color: #ffffff;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  box-shadow: 0 4px 12px rgba(2, 132, 199, 0.45);
+  border: 1.5px solid #e0f2fe;
+  white-space: nowrap;
+}
+
+.visual-spotlight-pin__arrow {
+  width: 0;
+  height: 0;
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  border-top: 7px solid #0284c7;
+}
+
+.visual-spotlight-pin--pulse .visual-spotlight-pin__badge {
+  animation: spotlight-bounce 0.85s ease-in-out 4;
+}
+
+@keyframes spotlight-bounce {
+  0%,
+  100% {
+    transform: translateY(0);
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.75);
+  }
+  50% {
+    transform: translateY(-5px);
+    box-shadow: 0 0 0 8px rgba(56, 189, 248, 0);
+  }
 }
 
 @media (max-width: 640px) {
