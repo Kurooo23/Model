@@ -2,9 +2,9 @@ name: Inferensi Kematangan Cabai (RT-DETR)
 
 on:
   # Jadwal otomatis 3x sehari sesuai Proposal TA:
-  # 08:00, 13:00, 17:00 WITA (UTC+8) = 00:00, 05:00, 09:00 UTC
+  # 08:02, 13:02, 17:02 WITA (UTC+8) = 00:02, 05:02, 09:02 UTC (menghindari antrean puncak menit :00)
   schedule:
-    - cron: '0 0,5,9 * * *'
+    - cron: '2 0,5,9 * * *'
   # Tombol manual di tab Actions untuk tes kapan saja
   workflow_dispatch:
     inputs:
@@ -24,6 +24,11 @@ on:
         type: string
       all_dates:
         description: 'Hitung ulang SEMUA tanggal sebelumnya secara kronologis (centang jika baru ganti varietas pot di pertengahan)'
+        required: false
+        default: false
+        type: boolean
+      as_auto:
+        description: 'Simpan dengan prefix nama file auto_ & source scheduled (untuk pengganti sesi terjadwal)'
         required: false
         default: false
         type: boolean
@@ -126,5 +131,5 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           RTSP_URL: ${{ secrets.RTSP_URL }}
         run: |
-          SOURCE="${{ github.event_name == 'schedule' && 'scheduled' || 'manual' }}"
+          SOURCE="${{ (github.event_name == 'schedule' || inputs.as_auto) && 'scheduled' || 'manual' }}"
           python main.py cloud-run --config config.json --duration 30 --source "$SOURCE"

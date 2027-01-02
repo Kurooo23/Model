@@ -792,6 +792,7 @@ def test_delete_overrides_carry_forward_to_suppress_false_positives_in_later_ses
     from chili_analyzer.cloud_worker import _wita_slot_name
 
     assert _wita_slot_name("08:09") == "pagi"
+    assert _wita_slot_name("12:43") is None
     assert _wita_slot_name("13:13") == "siang"
     assert _wita_slot_name("17:12") == "sore"
     assert _wita_slot_name("20:52") is None

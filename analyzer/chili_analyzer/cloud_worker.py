@@ -579,26 +579,30 @@ def _try_import_psutil():
 
 
 def _wita_slot_name(hhmm: str) -> str | None:
-    """Memetakan jam WITA (HH:MM) ke slot Proposal TA: pagi (07-10), siang (11-14), sore (15-18).
-    Mengembalikan None jika di luar jam pencahayaan alami (malam hari)."""
+    """Memetakan jam WITA (HH:MM) ke jendela resmi Proposal TA:
+    pagi (08:00-09:59), siang (13:00-14:59), sore (17:00-18:59).
+    Mengembalikan None jika di luar jendela resmi (mis. cron pagi yang telat sampai 12:43 atau malam hari)."""
     try:
         hour = int(str(hhmm).split(":", 1)[0])
     except (ValueError, IndexError):
         return None
-    if 7 <= hour <= 10:
+    if 8 <= hour <= 9:
         return "pagi"
-    if 11 <= hour <= 14:
+    if 13 <= hour <= 14:
         return "siang"
-    if 15 <= hour <= 18:
+    if 17 <= hour <= 18:
         return "sore"
     return None
 
 
 def _should_skip_scheduled_run(client, resolved_date: str, resolved_session_time: str) -> str | None:
-    """Mencegah cron GitHub Actions yang telat merekam malam hari atau mendobel slot sesi yang sudah ada."""
+    """Mencegah cron GitHub Actions yang telat merekam di luar jam sesi resmi atau mendobel slot yang sudah ada."""
     slot = _wita_slot_name(resolved_session_time)
     if slot is None:
-        return f"Dilewati: cron telat masuk pada jam malam ({resolved_session_time} WITA, di luar 07:00-18:59 WITA)."
+        return (
+            f"Dilewati: cron telat masuk pada pukul {resolved_session_time} WITA "
+            "(di luar jendela resmi 08:00-09:59, 13:00-14:59, 17:00-18:59 WITA)."
+        )
     try:
         resp = (
             client.table("capture_sessions")
