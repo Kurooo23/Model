@@ -91,12 +91,11 @@ def auto_white_balance(image_bgr: np.ndarray) -> np.ndarray:
 def segment_chili_grabcut_detailed(
     image_bgr: np.ndarray,
     bbox: BoundingBox,
-    margin_ratio: float = 0.35,
+    margin_ratio: float = 0.15,
     iter_count: int = 5,
     morph_kernel_size: int = 3,
 ) -> GrabCutSegmentDetail:
-    """Memotong citra di sekitar bounding box (+margin background), lalu menjalankan
-    GrabCut berbasis masker (GC_INIT_WITH_MASK) + morfologi + komponen utama tengah."""
+    """Memotong citra di sekitar bounding box (+margin), lalu menjalankan GrabCut + morfologi."""
     cv2 = _import_cv2()
     img_h, img_w = image_bgr.shape[:2]
 
@@ -107,9 +106,8 @@ def segment_chili_grabcut_detailed(
 
     bw = max(1, bx2 - bx1)
     bh = max(1, by2 - by1)
-    eff_margin = max(0.35, float(margin_ratio))
-    pad_x = max(8, int(round(bw * eff_margin)))
-    pad_y = max(8, int(round(bh * eff_margin)))
+    pad_x = max(2, int(round(bw * margin_ratio)))
+    pad_y = max(2, int(round(bh * margin_ratio)))
 
     cx1 = max(0, bx1 - pad_x)
     cy1 = max(0, by1 - pad_y)
@@ -133,18 +131,7 @@ def segment_chili_grabcut_detailed(
             inner_rect_px=(rect_x, rect_y, rect_w, rect_h),
         )
 
-    # Inisialisasi GC_INIT_WITH_MASK:
-    # - Area di luar bounding box (margin >= 8 px / 35%) = pasti background (GC_BGD)
-    # - Area di dalam bounding box = probable foreground (GC_PR_FGD) agar kontur mengikuti siluet buah
-    # - Inti kecil di pusat buah (12% x 15%) = pasti foreground (GC_FGD) agar GrabCut tidak kolaps pada cabai tipis
-    gc_mask = np.full((crop_h, crop_w), cv2.GC_BGD, dtype=np.uint8)
-    gc_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = cv2.GC_PR_FGD
-    mx = rect_x + rect_w // 2
-    my = rect_y + rect_h // 2
-    seed_rx = max(1, int(round(rect_w * 0.12)))
-    seed_ry = max(1, int(round(rect_h * 0.15)))
-    cv2.ellipse(gc_mask, (mx, my), (seed_rx, seed_ry), 0, 0, 360, int(cv2.GC_FGD), -1)
-
+    gc_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
     bgd_model = np.zeros((1, 65), dtype=np.float64)
     fgd_model = np.zeros((1, 65), dtype=np.float64)
 
@@ -152,11 +139,11 @@ def segment_chili_grabcut_detailed(
         cv2.grabCut(
             crop,
             gc_mask,
-            None,
+            (rect_x, rect_y, rect_w, rect_h),
             bgd_model,
             fgd_model,
             max(1, iter_count),
-            cv2.GC_INIT_WITH_MASK,
+            cv2.GC_INIT_WITH_RECT,
         )
         fg_mask = np.where(
             (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD),
@@ -175,24 +162,17 @@ def segment_chili_grabcut_detailed(
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
 
-    # Ambil hanya komponen utama yang menyentuh pusat buah (atau komponen terbesar)
-    # agar serpihan daun di sudut kotak tidak ikut terhitung
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_mask, connectivity=8)
-    if num_labels > 2:
-        center_lbl = int(labels[my, mx])
-        if center_lbl > 0:
-            fg_mask = (labels == center_lbl).astype(np.uint8)
-        else:
-            largest_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-            fg_mask = (labels == largest_lbl).astype(np.uint8)
-
     inner_area = max(1, rect_w * rect_h)
-    if int(fg_mask.sum()) / inner_area < 0.08:
-        # Guard darurat jika GrabCut tetap kolaps ekstrem (< 8% luas bbox)
+    if int(fg_mask.sum()) / inner_area < 0.15:
+        # GrabCut kolaps (mis. cabai hijau tipis dikelilingi daun hijau pada margin sehingga
+        # piksel buah ikut terbuang sebagai background dan hanya tersisa beberapa piksel tepi/tangkai).
+        # Fallback ke masker inti elips di pusat bounding box agar tetap mengambil piksel kulit buah murni.
         fg_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
+        cx_in = rect_x + rect_w // 2
+        cy_in = rect_y + rect_h // 2
         ax_x = max(1, int(round(rect_w * 0.35)))
         ax_y = max(1, int(round(rect_h * 0.38)))
-        cv2.ellipse(fg_mask, (mx, my), (ax_x, ax_y), 0, 0, 360, 1, -1)
+        cv2.ellipse(fg_mask, (cx_in, cy_in), (ax_x, ax_y), 0, 0, 360, 1, -1)
         if int(fg_mask.sum()) == 0:
             fg_mask[rect_y : rect_y + rect_h, rect_x : rect_x + rect_w] = 1
 
